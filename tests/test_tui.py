@@ -1376,3 +1376,76 @@ def test_fallback_allows_same_target_repeats():
         letter_keys={"Inspect": ("I", "self")},
     )
     assert mapping["i"] == (0, 0)
+
+
+# --- Maintenance pass (2.5.4, #9) --------------------------------------------
+
+
+def test_configure_theme_rejects_bool_color_ints():
+    # isinstance(True, int) is True, so bools slipped through pair
+    # validation and reached curses as color ids (#9).
+    menu._PAIR_OVERRIDES.clear()
+    menu._GLYPHS.clear()
+    try:
+        menu.configure_theme(color_pairs={"frame": (True, -1)})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("bool color ints accepted")
+    assert menu._PAIR_OVERRIDES == {}  # nothing half-applied
+
+
+def test_configure_theme_rejects_control_glyphs():
+    # len(ch) == 1 accepted "\n" or "\x1b" as box glyphs, which corrupt
+    # curses rendering (#9).
+    for bad in ("\n", "\x1b", "\x00"):
+        menu._PAIR_OVERRIDES.clear()
+        menu._GLYPHS.clear()
+        try:
+            menu.configure_theme(glyphs={"hline": bad})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"control glyph {bad!r} accepted")
+        assert menu._GLYPHS == {}
+
+
+def test_configure_theme_rejects_wide_frame_glyphs():
+    # A wide border glyph overshoots the frame (the fill helper spaces it,
+    # corners have no such guard); frame-position glyphs must be one cell.
+    # The pointer draws inside padded rows, so it stays free.
+    menu._PAIR_OVERRIDES.clear()
+    menu._GLYPHS.clear()
+    try:
+        menu.configure_theme(glyphs={"tl": "日"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("wide frame glyph accepted")
+    menu.configure_theme(glyphs={"pointer": "日"})  # allowed
+    assert menu._GLYPHS.get("pointer") == "日"
+    menu._GLYPHS.clear()
+
+
+def test_tui_select_never_returns_fallback(monkeypatch):
+    # Documented contract: tui_select() handles a mid-menu curses death
+    # inline by running the text fallback, so hosts branching on FALLBACK
+    # were writing dead code; pin that (#9).
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    monkeypatch.setattr(menu, "_tui_select", lambda *a, **k: menu.FALLBACK)
+    monkeypatch.setattr("builtins.input", lambda prompt: "1")
+    got = menu.tui_select("T", [("S", ["Only"])])
+    assert got == (0, 0)
+
+
+def test_match_lines_folded_param_matches_the_plain_helper():
+    # The pager passes pre-casefolded lines so a jump skips the per-line
+    # casefold; results must be identical in both directions (#9).
+    lines = ["Alpha", "beta", "GAMMA", "alpha two", "beta"]
+    folded = [ln.casefold() for ln in lines]
+    for start in range(len(lines)):
+        for reverse in (False, True):
+            plain = menu._match_lines(lines, "ALPHA", start, reverse)
+            fast = menu._match_lines(lines, "ALPHA", start, reverse, folded=folded)
+            assert plain == fast
+    assert menu._match_lines(lines, "zz", 0, folded=folded) is None

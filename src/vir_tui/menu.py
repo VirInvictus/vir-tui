@@ -12,11 +12,13 @@ plain text when curses or a TTY is missing. Stdlib only."""
 import io
 import math
 import os
+import subprocess
 import sys
 import time
 import traceback
 import unicodedata
 from contextlib import contextmanager
+from itertools import chain
 from typing import Any, Self
 from collections.abc import Callable, Iterator
 
@@ -26,8 +28,6 @@ try:
     HAVE_CURSES = True
 except ImportError:
     HAVE_CURSES = False
-
-import subprocess
 
 from .core import tqdm
 
@@ -265,16 +265,15 @@ def prompt_out(label: str, default: str) -> str:
     return os.path.expanduser(ask(label, default) or default)
 
 
-def _out_note(path: str | None) -> str:
+def out_note(path: str | None) -> str:
     """Results-pager footer saying where a report landed, so 'where did my
     report go' answers itself."""
     return f"Report written to {os.path.abspath(path)}" if path else ""
 
 
-def out_note(path: str | None) -> str:
-    """Public form of :func:`_out_note`: hosts used to copy the private
-    helper verbatim because only the underscored name existed."""
-    return _out_note(path)
+# Internal callers and tests keep the historical private name (the direct-
+# alias pattern safe_addstr and pause use).
+_out_note = out_note
 
 
 def prompt_int(label: str, default: int) -> int:
@@ -535,13 +534,16 @@ def configure_theme(
         if (
             not isinstance(pair, tuple)
             or len(pair) != 2
-            or not all(isinstance(c, int) for c in pair)
+            or not all(isinstance(c, int) and not isinstance(c, bool) for c in pair)
         ):
+            # bool is an int subclass; True/False as color ids would render
+            # nonsense pairs (#9).
             raise ValueError(
                 f"color pair {name!r} must be an (fg, bg) tuple of curses "
                 f"color ints, got {pair!r}"
             )
     glyph_overrides = dict(glyphs or {})
+    frame_glyphs = set(_GLYPH_DEFAULTS) - {"pointer"}
     for name, ch in glyph_overrides.items():
         if name not in _GLYPH_DEFAULTS:
             raise ValueError(
@@ -549,6 +551,13 @@ def configure_theme(
             )
         if not isinstance(ch, str) or len(ch) != 1:
             raise ValueError(f"glyph {name!r} must be a single character, got {ch!r}")
+        if not ch.isprintable():
+            # A newline or escape as a box glyph corrupts the frame (#9).
+            raise ValueError(f"glyph {name!r} must be printable, got {ch!r}")
+        if name in frame_glyphs and _char_cells(ch) != 1:
+            # Frame geometry assumes one-cell borders; the fill helper can
+            # space a wide fill glyph out, corners and bars cannot (#9).
+            raise ValueError(f"glyph {name!r} must be one display cell, got {ch!r}")
     # Both maps validated: apply.
     _PAIR_OVERRIDES.update(pairs)
     _GLYPHS.update(glyph_overrides)
@@ -977,20 +986,13 @@ def _tui_select(
             flat.append((si, ii, label))
     filter_on = len(flat) >= _FILTER_MIN_ITEMS
 
-    def _draw(
-        stdscr, cur: int, visible, query: str, first_row: int
-    ) -> tuple[dict[int, int], int]:
-        """Draw the (possibly narrowed, possibly windowed) menu; returns
-        {screen row: visible index} for mouse hit-testing plus the first
-        rendered plan row, so the caller keeps the viewport anchored
-        between keypresses. A menu taller than the terminal scrolls in a
-        window that follows the selection."""
-        row_map: dict[int, int] = {}
+    def _build_plan(visible) -> list[tuple[str, Any]]:
+        """The content as one plan of rows: separators, headers, items.
+        Depends only on the filtered view, so it rebuilds on filter edits
+        instead of on every navigation keypress (#9)."""
         vis_by_si: dict[int, list[int]] = {}
         for vi, (si, _ii, _label) in enumerate(visible):
             vis_by_si.setdefault(si, []).append(vi)
-
-        # The content as one plan of rows: separators, headers, items.
         plan: list[tuple[str, Any]] = []
         for si, (hdr, _items) in enumerate(sections):
             vis = vis_by_si.get(si)
@@ -1002,7 +1004,17 @@ def _tui_select(
                 plan.append(("header", hdr))
             for vi in vis:
                 plan.append(("item", vi))
+        return plan
 
+    def _draw(
+        stdscr, cur: int, visible, query: str, first_row: int, plan
+    ) -> tuple[dict[int, int], int]:
+        """Draw the (possibly narrowed, possibly windowed) menu; returns
+        {screen row: visible index} for mouse hit-testing plus the first
+        rendered plan row, so the caller keeps the viewport anchored
+        between keypresses. A menu taller than the terminal scrolls in a
+        window that follows the selection."""
+        row_map: dict[int, int] = {}
         stdscr.erase()
         h, w = stdscr.getmaxyx()
         bx = max(0, (w - BOX_W) // 2)
@@ -1123,8 +1135,9 @@ def _tui_select(
         query = ""
         first_row = 0
         visible = _filter_visible(flat, query)
+        plan = _build_plan(visible)
         while True:
-            row_map, first_row = _draw(stdscr, cur, visible, query, first_row)
+            row_map, first_row = _draw(stdscr, cur, visible, query, first_row, plan)
             key = stdscr.get_wch()
             if key == curses.KEY_MOUSE:
                 try:
@@ -1168,6 +1181,7 @@ def _tui_select(
                     # Clearing the filter must widen the menu again, not
                     # leave the narrowed view on screen.
                     visible = _filter_visible(flat, query)
+                    plan = _build_plan(visible)
                     first_row = 0
                 else:
                     return None
@@ -1176,6 +1190,7 @@ def _tui_select(
                     query = query[:-1]
                     cur = 0
                     visible = _filter_visible(flat, query)
+                    plan = _build_plan(visible)
                     first_row = 0
             elif key in ("q", "Q") and not query:
                 return None
@@ -1187,6 +1202,7 @@ def _tui_select(
                 query += key
                 cur = 0
                 visible = _filter_visible(flat, query)
+                plan = _build_plan(visible)
                 first_row = 0
             if visible and cur >= len(visible):
                 cur = len(visible) - 1
@@ -1422,9 +1438,12 @@ def build_fallback(
     return display, mapping, n
 
 
-# The sentinels tui_select can return besides a (section, item) tuple or
-# None: FALLBACK means curses died mid-menu and the host loop should
-# re-enter (text_mode() is True from then on), INVALID means the typed
+# The text-fallback sentinels. Contract truth (previously documented the
+# other way around, #9): tui_select() handles a mid-menu curses death
+# itself by running the text fallback inline, so it never returns
+# FALLBACK - a host branch on it is dead code. FALLBACK stays exported
+# with its string value for backwards compatibility (and is what the
+# private one-shot menu hands its caller). INVALID is real: the typed
 # text-menu choice matched nothing and the menu should re-ask. Named
 # constants so hosts stop comparing magic strings; the string values keep
 # working for existing comparisons.
@@ -1454,24 +1473,77 @@ def tui_select(
 # =====================================
 
 
+def _draw_runs(
+    stdscr,
+    y: int,
+    cx: int,
+    seg: str,
+    a: int,
+    b: int,
+    attr: int,
+    match_attr: int,
+) -> None:
+    """Draw ``seg`` in plain/matched runs split at the match bounds ``a``
+    and ``b`` (viewport columns relative to the content start); matches
+    reaching in from off-screen left or running past the right edge clip
+    naturally, and a wide character straddling an edge renders whole in
+    the run it starts. Runs accumulate in a list with a running cell
+    width: per-character concatenation plus a width rescan per flush
+    showed on long highlighted lines (#9). Module-level so the pager's
+    per-line hot path allocates nothing."""
+    pos = 0
+    run_chars: list[str] = []
+    run_w = 0
+    run_match = False
+    for ch in seg:
+        wch = _char_cells(ch)
+        is_match = pos + wch > a and pos < b
+        if run_chars and is_match != run_match:
+            _safe_addstr(
+                stdscr, y, cx, "".join(run_chars), match_attr if run_match else attr
+            )
+            cx += run_w
+            run_chars = []
+            run_w = 0
+        run_match = is_match
+        run_chars.append(ch)
+        run_w += wch
+        pos += wch
+    if run_chars:
+        _safe_addstr(
+            stdscr, y, cx, "".join(run_chars), match_attr if run_match else attr
+        )
+
+
 def _match_lines(
-    lines: list[str], query: str, start: int = 0, reverse: bool = False
+    lines: list[str],
+    query: str,
+    start: int = 0,
+    reverse: bool = False,
+    folded: list[str] | None = None,
 ) -> int | None:
     """Index of the first line containing ``query`` (case-insensitive),
     searching forward from ``start`` (backward when ``reverse``) and
-    wrapping around once. None when there is no match. A pure helper so
-    pager search is testable without a curses session."""
+    wrapping around once. None when there is no match. ``folded`` passes
+    pre-casefolded lines (the pager caches them per search) so a jump
+    skips the per-line casefold. A pure helper so pager search is testable
+    without a curses session."""
     q = query.casefold()
     if not q or not lines:
         return None
     n = len(lines)
     start = max(0, min(start, n - 1))
+    source = lines if folded is None else folded
+    # Lazy index chains: materializing two O(len(lines)) lists per jump
+    # was pure garbage on 50k-line reports (#9).
     if reverse:
-        order = list(range(start, -1, -1)) + list(range(n - 1, start, -1))
+        order = chain(range(start, -1, -1), range(n - 1, start, -1))
     else:
-        order = list(range(start, n)) + list(range(start))
+        order = chain(range(start, n), range(start))
     for i in order:
-        if q in lines[i].casefold():
+        line = source[i]
+        # Pre-folded sources compare directly; raw lines still casefold.
+        if q in (line if folded is not None else line.casefold()):
             return i
     return None
 
@@ -1526,6 +1598,10 @@ def tui_page(title: str, content: str) -> None:
         # because `n` restarted the search from that clamped offset (#1).
         # A new search resets the cursor; manual scrolling leaves it alone.
         match_cur = None
+        # Casefolded lines, built lazily on the first search: paging
+        # without a search never pays for them, and with one the per-jump
+        # casefold disappears (#9).
+        folded: list[str] | None = None
         while True:
             stdscr.erase()
             h, w = stdscr.getmaxyx()
@@ -1601,10 +1677,13 @@ def tui_page(title: str, content: str) -> None:
                     # never count as match cells (#5).
                     doc_start = left + 1 if left else 0
                     avail = visible_w - 1 if left else visible_w
-                    seg = _slice_cells(ln, doc_start, avail)
+                    # Clip is known from the line's cell count before any
+                    # slicing: each visible line is sliced exactly once per
+                    # frame (the first cut sliced it twice, #9).
                     clipped_right = cells - doc_start > avail
-                    if clipped_right and seg:
-                        seg = _slice_cells(ln, doc_start, avail - 1)
+                    seg = _slice_cells(
+                        ln, doc_start, avail - 1 if clipped_right else avail
+                    )
                     prefix = "…" if left and seg else ""
                     suffix = "…" if clipped_right and seg else ""
                     span = _match_span(ln, query) if query else None
@@ -1625,41 +1704,23 @@ def tui_page(title: str, content: str) -> None:
                         # whole in the run it starts. `a`/`b` are match
                         # bounds in viewport columns relative to the content
                         # start; matches reaching in from off-screen left or
-                        # running past the right edge clip naturally.
+                        # running past the right edge clip naturally. Runs
+                        # accumulate in a list with a running cell width:
+                        # per-character concatenation plus a width rescan
+                        # per flush showed on long highlighted lines (#9).
                         mstart, mend = span
                         a = _cell_width(ln[:mstart]) - doc_start
                         b = a + _cell_width(ln[mstart:mend])
-                        pos = 0
-                        run = ""
-                        run_match = None
-                        for ch in seg:
-                            wch = _char_cells(ch)
-                            is_match = pos + wch > a and pos < b
-                            if run and is_match != run_match:
-                                _safe_addstr(
-                                    stdscr,
-                                    i + 1,
-                                    cx,
-                                    run,
-                                    item_attr | curses.A_REVERSE
-                                    if run_match
-                                    else item_attr,
-                                )
-                                cx += _cell_width(run)
-                                run = ""
-                            run_match = is_match
-                            run += ch
-                            pos += wch
-                        if run:
-                            _safe_addstr(
-                                stdscr,
-                                i + 1,
-                                cx,
-                                run,
-                                item_attr | curses.A_REVERSE
-                                if run_match
-                                else item_attr,
-                            )
+                        _draw_runs(
+                            stdscr,
+                            i + 1,
+                            cx,
+                            seg,
+                            a,
+                            b,
+                            item_attr,
+                            item_attr | curses.A_REVERSE,
+                        )
                     if suffix:
                         _safe_addstr(stdscr, i + 1, suffix_x, suffix, item_attr)
                 _safe_addstr(stdscr, i + 1, bx + content_w - 1, _glyph("vline"), fa)
@@ -1690,10 +1751,12 @@ def tui_page(title: str, content: str) -> None:
                     pass  # Esc keeps the current query
                 elif got.strip():
                     query = got.strip()
-                    match_count = sum(
-                        1 for ln in lines if query.casefold() in ln.casefold()
-                    )
-                    hit = _match_lines(lines, query, top)
+                    # Casefolded once per search, not once per line per
+                    # jump: the content is constant while paging (#9).
+                    folded = [ln.casefold() for ln in lines]
+                    needle = query.casefold()
+                    match_count = sum(1 for f in folded if needle in f)
+                    hit = _match_lines(lines, query, top, folded=folded)
                     match_cur = hit
                     if hit is not None:
                         top = hit
@@ -1707,13 +1770,13 @@ def tui_page(title: str, content: str) -> None:
                 # Wrap modulo the line count so the last line's matches are
                 # reachable and the first line's are re-reachable (#1).
                 origin = 0 if match_cur is None else (match_cur + 1) % len(lines)
-                hit = _match_lines(lines, query, origin)
+                hit = _match_lines(lines, query, origin, folded=folded)
                 if hit is not None:
                     match_cur = hit
                     top = hit
             elif key == "N" and query and lines:
                 origin = 0 if match_cur is None else (match_cur - 1) % len(lines)
-                hit = _match_lines(lines, query, origin, reverse=True)
+                hit = _match_lines(lines, query, origin, reverse=True, folded=folded)
                 if hit is not None:
                     match_cur = hit
                     top = hit

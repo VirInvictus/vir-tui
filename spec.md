@@ -15,10 +15,10 @@
      - type-to-filter in `tui_select` on menus of `_FILTER_MIN_ITEMS` (15)+ entries: printable keys narrow the view incrementally; below the threshold keys keep their plain meanings,
      - `run_with_capture` for paging a mode's captured stdout/stderr.
    - Public style constants (`CP_FRAME` … `CP_HINT`) let hosts render their own widgets into the session screen without mirroring private ids. Ids 1-6 are re-initialized at every screen open and are reserved: hosts use the constants as-is or pick ids 7+ for private pairs. `safe_addstr`, the out-of-bounds-safe write every widget uses, is public for the same audience.
-   - The text fallback's sentinels are public constants: `FALLBACK` (`"fallback"`, curses died mid-menu, re-enter) and `INVALID` (`"invalid"`, unmatched text choice, re-ask); the string values keep working.
+   - The text fallback's sentinels are public constants: `INVALID` (`"invalid"`, unmatched text choice, re-ask) is the one hosts can see from `tui_select`; `FALLBACK` (`"fallback"`) stays exported for backwards compatibility, but `tui_select` handles a mid-menu curses death itself by running the text fallback inline and never returns it; the string values keep working.
    - The package is fully type-annotated and carries a `py.typed` marker.
 
 4. **Guarantees**:
    - Must fail gracefully and degrade if `sys.stdout` is not a TTY: every widget has a plain-text fallback (menus become numbered typed lists, the pager prints, progress stays silent when piped).
    - Generic by contract: no host-domain menus or strings; hosts pass their own sections/aliases/letter keys to `tui_select`.
-   - Widths are measured in terminal display cells (East Asian wide characters take 2, combining marks 0), so CJK labels pad, pan, and truncate to what the terminal actually shows.
+   - Widths are measured in terminal display cells (East Asian wide characters take 2; nonspacing and enclosing marks and zero-width format characters take 0), so CJK labels pad, pan, and truncate to what the terminal actually shows.
