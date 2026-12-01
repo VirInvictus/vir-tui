@@ -383,21 +383,46 @@ def flash(msg: str) -> None:
 
 
 def box_menu(title: str, sections: list, width: int = 44) -> None:
-    """Fallback text menu for environments without curses."""
-    iw = width - 4
-    print(f"\n  ╔{'═' * (width - 2)}╗")
-    print(f"  ║ {title:^{iw}} ║")
-    print(f"  ╠{'═' * (width - 2)}╣")
+    """Fallback text menu for environments without curses. Drawn through
+    the shared cell helpers and the themed glyph table like the curses
+    boxes: hardcoded glyphs ignored configure_theme, and code-point
+    formatting let CJK and long labels break the right border (#8)."""
+    hw = width - 2  # fill cells between the corners
+    iw = width - 4  # inner cells between "║ " and " ║"
+    print("\n  " + _glyph("tl") + _hfill(_glyph("hline"), hw) + _glyph("tr"))
+    print(
+        "  " + _glyph("vline") + " " + _center_cells(title, iw) + " " + _glyph("vline")
+    )
+    print("  " + _glyph("join_l") + _hfill(_glyph("hline"), hw) + _glyph("join_r"))
     first = True
     for header, items in sections:
         if not first:
-            print(f"  ╟{'─' * (width - 2)}╢")
+            print(
+                "  "
+                + _glyph("soft_l")
+                + _hfill(_glyph("hline_light"), hw)
+                + _glyph("soft_r")
+            )
         first = False
         if header:
-            print(f"  ║  {header:<{iw - 1}} ║")
+            print(
+                "  "
+                + _glyph("vline")
+                + "  "
+                + _pad_cells(header, iw - 1)
+                + " "
+                + _glyph("vline")
+            )
         for item in items:
-            print(f"  ║    {item:<{iw - 3}} ║")
-    print(f"  ╚{'═' * (width - 2)}╝")
+            print(
+                "  "
+                + _glyph("vline")
+                + "    "
+                + _pad_cells(item, iw - 3)
+                + " "
+                + _glyph("vline")
+            )
+    print("  " + _glyph("bl") + _hfill(_glyph("hline"), hw) + _glyph("br"))
 
 
 def pause() -> None:
@@ -601,8 +626,11 @@ _TUI_INNER = _TUI_BOX_W - 2  # chars between the two ║ borders
 
 def _char_cells(ch: str) -> int:
     """Display cells one character occupies: East Asian wide/fullwidth
-    characters take 2, combining marks take 0, everything else 1."""
-    if unicodedata.combining(ch):
+    characters take 2, zero-width marks and format characters take 0
+    (some of them, like the variation selectors, carry combining class 0
+    and a combining check alone would count them as a full cell), and
+    everything else 1."""
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
@@ -664,28 +692,43 @@ def _tail_cells(text: str, width: int) -> str:
 
 def _pad_cells(text: str, width: int) -> str:
     """``text`` right-padded with spaces to exactly ``width`` cells (or
-    truncated to it), so box rows always meet the borders."""
-    return _fit_cells(text, width) + " " * max(0, width - _cell_width(text))
+    truncated to it), so box rows always meet the borders. Padding is
+    computed from the truncated width: a wide character dropped at an odd
+    boundary used to leave the row a cell short (#4)."""
+    fitted = _fit_cells(text, width)
+    return fitted + " " * max(0, width - _cell_width(fitted))
 
 
 def _center_cells(text: str, width: int) -> str:
-    """``text`` centered in ``width`` cells (truncated when too wide)."""
+    """``text`` centered in ``width`` cells (truncated and padded to
+    exactly ``width`` when too wide)."""
     w = _cell_width(text)
     if w >= width:
-        return _fit_cells(text, width)
+        return _pad_cells(text, width)
     left = (width - w) // 2
     return " " * left + text + " " * (width - w - left)
+
+
+def _hfill(glyph: str, cells: int) -> str:
+    """A horizontal fill of exactly ``cells`` display cells built from
+    ``glyph``; a remainder a wider glyph cannot divide lands as spaces so a
+    themed glyph can never overshoot the frame."""
+    fill = _char_cells(glyph) or 1
+    count = max(0, cells // fill)
+    return glyph * count + " " * max(0, cells - count * fill)
 
 
 def _hborder(
     stdscr, y: int, x: int, inner: int, left: str, mid: str, right: str, attr: int
 ) -> None:
-    """One horizontal border row: corner glyphs around a fill of ``inner``
-    display cells. Single-site so every box measures its fill in cells and
-    a themed glyph can never overflow a frame."""
-    fill = _char_cells(mid) or 1
-    count = max(0, (inner - _char_cells(left) - _char_cells(right)) // fill)
-    _safe_addstr(stdscr, y, x, left + mid * count + right, attr)
+    """One horizontal border row: corner glyphs around a fill of exactly
+    ``inner`` display cells. Callers pass the width between the corners,
+    so the fill spans it whole (subtracting the corners here drew every
+    box 2 columns short, #4). Single-site so every box measures its fill
+    in cells; the fill glyph can never overshoot the frame (a corner
+    glyph wider than one cell still can, until configure_theme validates
+    glyph widths)."""
+    _safe_addstr(stdscr, y, x, left + _hfill(mid, inner) + right, attr)
 
 
 # =====================================
@@ -1052,16 +1095,19 @@ def _tui_select(
                 except curses.error:
                     continue
                 hit = row_map.get(my)
-                if hit is None:
-                    continue
-                if bstate & curses.BUTTON1_DOUBLE_CLICKED:
-                    return visible[hit][:2]
-                if bstate & curses.BUTTON1_CLICKED:
-                    cur = hit
-                elif bstate & curses.BUTTON4_PRESSED:
-                    cur = (cur - 1) % max(1, len(visible))
+                # The wheel works anywhere on screen (the pager's does):
+                # only clicks need to land on an item row, so the wheel
+                # branches must run before the hit check (#8).
+                if bstate & curses.BUTTON4_PRESSED:
+                    if visible:
+                        cur = (cur - 1) % len(visible)
                 elif bstate & curses.BUTTON5_PRESSED:
-                    cur = (cur + 1) % max(1, len(visible))
+                    if visible:
+                        cur = (cur + 1) % len(visible)
+                elif bstate & curses.BUTTON1_DOUBLE_CLICKED and hit is not None:
+                    return visible[hit][:2]
+                elif bstate & curses.BUTTON1_CLICKED and hit is not None:
+                    cur = hit
             # Guard discipline: on filter-capable menus the printable letters
             # j/k belong to the filter, because the documented contract is
             # "printable characters type a filter" and dispatching them to
@@ -1411,6 +1457,12 @@ def tui_page(title: str, content: str) -> None:
         left = 0
         query = ""
         match_count = 0
+        # The search cursor is its own variable, not the viewport offset:
+        # the paint clamp rewrites `top` to the last valid viewport start,
+        # and a match deep in the final viewport used to be unreachable
+        # because `n` restarted the search from that clamped offset (#1).
+        # A new search resets the cursor; manual scrolling leaves it alone.
+        match_cur = None
         while True:
             stdscr.erase()
             h, w = stdscr.getmaxyx()
@@ -1444,7 +1496,7 @@ def tui_page(title: str, content: str) -> None:
                 stdscr,
                 0,
                 bx + 2,
-                f" {title} ",
+                _fit_cells(f" {title} ", max(0, content_w - 4)),
                 curses.color_pair(_CP_TITLE) | curses.A_BOLD,
             )
             _hborder(
@@ -1479,27 +1531,44 @@ def tui_page(title: str, content: str) -> None:
                     ln = lines[top + i]
                     cells = line_cells[top + i]
                     # Ellipsis markers show that a line continues off-screen.
-                    # The visible run is sliced by display cells so a wide
-                    # character never straddles a border or a pan edge.
-                    seg = _slice_cells(ln, left, visible_w)
-                    if cells - left > visible_w and seg:
-                        seg = _slice_cells(ln, left, visible_w - 1) + "…"
-                    if left and seg:
-                        seg = "…" + _tail_cells(seg, visible_w - 1)
+                    # The panned view reserves column 0 for the left one and
+                    # reads document cells from left+1, so every viewport
+                    # column maps to exactly one document cell and highlight
+                    # spans stay aligned; the indicators are drawn plain and
+                    # never count as match cells (#5).
+                    doc_start = left + 1 if left else 0
+                    avail = visible_w - 1 if left else visible_w
+                    seg = _slice_cells(ln, doc_start, avail)
+                    clipped_right = cells - doc_start > avail
+                    if clipped_right and seg:
+                        seg = _slice_cells(ln, doc_start, avail - 1)
+                    prefix = "…" if left and seg else ""
+                    suffix = "…" if clipped_right and seg else ""
                     span = _match_span(ln, query) if query else None
+                    cx = bx + 2 + _cell_width(prefix)
+                    # The suffix column is measured, never inherited from the
+                    # draw cursor: the highlight loop's cx stops at the last
+                    # run's start, and the plain path never advances it, so
+                    # reusing it put the ellipsis on top of a real cell
+                    # (review finding on the first 2.5.2 cut).
+                    suffix_x = cx + _cell_width(seg)
+                    if prefix:
+                        _safe_addstr(stdscr, i + 1, bx + 2, prefix, item_attr)
                     if span is None:
-                        _safe_addstr(stdscr, i + 1, bx + 2, seg, item_attr)
+                        _safe_addstr(stdscr, i + 1, cx, seg, item_attr)
                     else:
                         # Draw in runs so the matched cells render reversed;
                         # a wide character straddling the match edge renders
-                        # whole in the run it starts.
+                        # whole in the run it starts. `a`/`b` are match
+                        # bounds in viewport columns relative to the content
+                        # start; matches reaching in from off-screen left or
+                        # running past the right edge clip naturally.
                         mstart, mend = span
-                        a = _cell_width(ln[:mstart]) - left
+                        a = _cell_width(ln[:mstart]) - doc_start
                         b = a + _cell_width(ln[mstart:mend])
                         pos = 0
                         run = ""
                         run_match = None
-                        cx = bx + 2
                         for ch in seg:
                             wch = _char_cells(ch)
                             is_match = pos + wch > a and pos < b
@@ -1528,6 +1597,8 @@ def tui_page(title: str, content: str) -> None:
                                 if run_match
                                 else item_attr,
                             )
+                    if suffix:
+                        _safe_addstr(stdscr, i + 1, suffix_x, suffix, item_attr)
                 _safe_addstr(stdscr, i + 1, bx + content_w - 1, _glyph("vline"), fa)
 
             stdscr.refresh()
@@ -1558,15 +1629,22 @@ def tui_page(title: str, content: str) -> None:
                         1 for ln in lines if query.casefold() in ln.casefold()
                     )
                     hit = _match_lines(lines, query, top)
+                    match_cur = hit
                     if hit is not None:
                         top = hit
-            elif key == "n" and query:
-                hit = _match_lines(lines, query, min(top + 1, len(lines) - 1))
+            elif key == "n" and query and lines:
+                # Wrap modulo the line count so the last line's matches are
+                # reachable and the first line's are re-reachable (#1).
+                origin = 0 if match_cur is None else (match_cur + 1) % len(lines)
+                hit = _match_lines(lines, query, origin)
                 if hit is not None:
+                    match_cur = hit
                     top = hit
-            elif key == "N" and query:
-                hit = _match_lines(lines, query, max(top - 1, 0), reverse=True)
+            elif key == "N" and query and lines:
+                origin = 0 if match_cur is None else (match_cur - 1) % len(lines)
+                hit = _match_lines(lines, query, origin, reverse=True)
                 if hit is not None:
+                    match_cur = hit
                     top = hit
             elif key == curses.KEY_MOUSE:
                 try:

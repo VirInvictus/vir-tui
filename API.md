@@ -15,13 +15,13 @@ The full exported surface of `vir_tui`, with the contract each name carries. Eve
 ## Menu
 
 - **`tui_select(title, sections, hints=..., aliases=None, letter_keys=None)`** — full-screen arrow-key menu. `sections` is a list of `(header, items)`; returns the chosen `(section_index, item_index)`, or `None` on quit/Esc. Menus taller than the terminal scroll in a viewport that follows the selection, with an `item i/N` counter in the hints. Type-to-filter arms at 15+ entries: printable characters narrow the view (backspace edits, Esc clears then quits, Enter selects). `aliases` and `letter_keys` apply to the numbered text fallback only; inside curses, navigation is arrows, mouse, and the filter. On interpreters without curses the call degrades to the text menu and returns the same shapes, plus the string sentinels **`FALLBACK`** (`"fallback"`: curses died mid-menu, re-enter; `text_mode()` is True from then on) and **`INVALID`** (`"invalid"`: unmatched text choice, re-ask).
-- **`box_menu(title, sections)`** — the plain double-line text menu the fallback renders.
+- **`box_menu(title, sections)`** — the plain double-line text menu the fallback renders, drawn through the shared cell helpers and the themed glyph table like the curses widgets: `configure_theme(glyphs=...)` restyles it, and CJK or long labels truncate and pad to the frame instead of breaking the right border.
 - **`build_fallback(sections, aliases=None, letter_keys=None)`** — the fallback's `(display, mapping, max_n)`: letter keys become fixed choices (a digit letter key raises `ValueError`; they collide with the auto numbers), everything else is auto-numbered.
 - **`fallback_input(prompt, mapping)`** — one text-menu prompt; returns the mapping value, `None` on EOF (treated as quit), or `INVALID`. `KeyboardInterrupt` propagates so Ctrl-C exits 130 like the curses menu.
 
 ## Pager
 
-- **`tui_page(title, content)`** — scrollable, pannable pager for long text: arrows scroll, `←→` pan (8 columns), `/` search with `n`/`N` match jumping (wrap-around), matched spans highlighted, and a `line i/N · M matches` indicator in the hints; `g`/`G` top/bottom, mouse wheel pages, `q`/Esc/Enter closes. Tab stops expand; `\r` and `\x00` frames are stripped. Without curses: prints and pauses.
+- **`tui_page(title, content)`** — scrollable, pannable pager for long text: arrows scroll, `←→` pan (8 columns), `/` search with `n`/`N` match jumping (wrap-around; navigation continues from the last matched line, so manual scrolling never makes a hit unreachable and the final viewport's matches wrap), matched spans highlighted (panned lines keep highlight and indicator cells aligned), and a `line i/N · M matches` indicator in the hints; `g`/`G` top/bottom, mouse wheel pages, `q`/Esc/Enter closes. Long titles truncate to the frame. Tab stops expand; `\r` and `\x00` frames are stripped. Without curses: prints and pauses.
 
 ## Progress
 

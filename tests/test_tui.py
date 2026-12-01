@@ -995,3 +995,143 @@ def test_pty_open_screen_ignores_python_level_stdout_swap():
     finally:
         os.close(master)
         os.close(slave)
+
+
+# --- Rendering geometry and pager search (2.5.2, #4/#8/#1/#5) ----------------
+
+
+def test_hborder_spans_the_full_inner_width():
+    # _hborder subtracted the corner widths from a parameter every caller
+    # already excludes them from, so every curses box drew 2 columns short
+    # and the right corners floated inside the side walls (#4).
+    class _Scr:
+        def __init__(self):
+            self.drawn = []
+
+        def addstr(self, y, x, t, a=0):
+            self.drawn.append((y, x, t))
+
+    scr = _Scr()
+    menu._hborder(scr, 0, 10, menu._TUI_INNER, "╔", "═", "╗", 0)
+    drawn = scr.drawn[0][2]
+    assert menu._cell_width(drawn) == menu._TUI_INNER + 2
+    assert drawn.startswith("╔") and drawn.endswith("╗")
+
+
+def test_pad_and_center_cells_fill_the_truncated_width():
+    # Padding was computed from the pre-truncation width, so a wide
+    # character dropped at an odd boundary left the row a cell short of
+    # the box (#4).
+    assert menu._cell_width(menu._pad_cells("日本語", 5)) == 5
+    assert menu._cell_width(menu._center_cells("日本語", 5)) == 5
+    assert menu._pad_cells("日本語", 5) == "日本 "
+
+
+def test_char_cells_measures_zero_width_formats_as_zero():
+    # ZWSP/ZWNJ/ZWJ and variation selectors have combining class 0 but
+    # occupy no cell; counting them as 1 drifted every width (#4).
+    assert menu._char_cells("\u200b") == 0
+    assert menu._char_cells("\u200d") == 0
+    assert menu._char_cells("\ufe0f") == 0
+
+
+def test_box_menu_respects_theme_glyphs_and_cell_widths(capsys):
+    # The text fallback hardcoded double-line glyphs and formatted by code
+    # points, so configure_theme glyphs were ignored and CJK or long labels
+    # broke the right border (#8).
+    menu.configure_theme(
+        glyphs={
+            "tl": "+",
+            "tr": "+",
+            "bl": "+",
+            "br": "+",
+            "join_l": "+",
+            "join_r": "+",
+            "soft_l": "+",
+            "soft_r": "+",
+            "hline": "-",
+            "hline_light": ".",
+            "vline": "|",
+        }
+    )
+    try:
+        menu.box_menu("日本語タイトル", [("Section", ["日本語アイテム", "A" * 55])])
+    finally:
+        menu._GLYPHS.clear()
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    widths = {menu._cell_width(ln) for ln in lines}
+    assert len(widths) == 1  # every row exactly as wide as the frame
+    assert "+" in lines[0] and "|" in lines[1]  # themed glyphs, not ╔ ═ ║
+
+
+def test_menu_wheel_scrolls_outside_item_rows(monkeypatch, one_shot_screen):
+    # The wheel branches ran after the hit check, so scrolling with the
+    # pointer over the title, a header, or a margin did nothing (#8).
+    one_shot_screen.keys = iter([menu.curses.KEY_MOUSE, "\r"])
+    monkeypatch.setattr(
+        menu.curses,
+        "getmouse",
+        lambda: (0, 10, 0, 0, menu.curses.BUTTON5_PRESSED),
+    )
+    assert menu._tui_select("Menu", [("Sec", ["A", "B", "C"])]) == (0, 1)
+
+
+def test_pager_search_wraps_across_the_last_viewport(monkeypatch, one_shot_screen):
+    # The viewport offset doubled as the search origin, and the paint clamp
+    # rewrote it: once the view sat on the last viewport, n kept re-finding
+    # the same hit instead of wrapping (#1, #5's boundary half).
+    lines = [f"filler {i}" for i in range(30)]
+    lines[0] = "X top"
+    lines[10] = "X middle"
+    lines[25] = "X deep"
+    one_shot_screen.keys = iter(["/", "n", "n", "n", "q"])
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: "X")
+    menu.tui_page("T", "\n".join(lines))
+    hints = [t for _y, _x, t in one_shot_screen.drawn if "matches" in t]
+    assert hints and "line 1/30" in hints[-1]  # third n wrapped back to line 0
+
+
+def test_pager_panned_highlight_stays_aligned(monkeypatch, one_shot_screen):
+    # With the left ellipsis in play, the content shifted a cell right while
+    # the highlight math assumed it had not, so the reversed run covered the
+    # ellipsis and dropped the match's first cell (#5).
+    one_shot_screen.keys = iter(["/", "l", "q"])
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: "ab")
+    menu.tui_page("T", "x" * 100 + "\n01234567abZZ")
+    texts = [t for _y, _x, t in one_shot_screen.drawn]
+    assert "…a" not in texts  # the shift artifact: ellipsis inside the match
+    assert "…" in texts  # the indicator drawn plain, outside the runs
+    # The clipped first line's suffix lands after the content: prefix at 2,
+    # 74 content cells at 3..76, right ellipsis at 77. The first 2.5.2 cut
+    # drew it at the last run's start column, wiping a real character.
+    row1 = [(x, t) for y, x, t in one_shot_screen.drawn if y == 1]
+    assert (77, "…") in row1
+
+
+def test_pager_clipped_line_draws_ellipsis_after_the_content(
+    monkeypatch, one_shot_screen
+):
+    # No search armed, one over-long line: the pager's default state. The
+    # right ellipsis must follow the visible text, never overwrite its
+    # first cell (the fake screen records draws without modeling
+    # overwrite, so the column positions are pinned explicitly).
+    one_shot_screen.keys = iter(["q"])
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    menu.tui_page("T", "y" * 100)
+    row1 = [(x, t) for y, x, t in one_shot_screen.drawn if y == 1]
+    assert [(x, t) for x, t in row1 if t == "y" * 75] == [(2, "y" * 75)]
+    assert [x for x, t in row1 if t == "…"] == [2 + 76 - 1]
+
+
+def test_pager_title_truncates_inside_the_border(monkeypatch, one_shot_screen):
+    # Long titles were drawn verbatim over the top border, overwriting the
+    # right corner (#5).
+    one_shot_screen.keys = iter(["q"])
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    menu.tui_page("A" * 60, "body")
+    ends = [x + menu._cell_width(t) for y, x, t in one_shot_screen.drawn if y == 0]
+    # 80 columns, 4-cell body: content_w = 46, bx = 17; nothing may pass
+    # the right corner at bx + content_w.
+    assert ends and max(ends) <= 17 + 46
