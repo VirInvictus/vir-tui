@@ -12,10 +12,11 @@ except ImportError:
     # Minimal fallback if tqdm is missing
     class tqdm:
         """Minimal stand-in for the real tqdm: iteration counting, an
-        optional description line, update()/close()/set_description(), and
-        the write() classmethod. Deliberately not a context manager
-        (consumers drive update()/close() directly) and unknown kwargs are
-        absorbed, which covers every surface the consumers exercise."""
+        optional description line, update()/close()/set_description(), the
+        write() classmethod, and the real tqdm's context-manager shape
+        (`with` closes; progress() returns either class, so both must work
+        as context managers, #7). Unknown kwargs are absorbed, which covers
+        every surface the consumers exercise."""
 
         def __init__(
             self,
@@ -39,10 +40,16 @@ except ImportError:
 
         def __iter__(self):
             if self.iterable is None:
-                return self
+                return  # a bare `return self` inside a generator body is a bug
             for item in self.iterable:
                 yield item
                 self.update(1)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
 
         def update(self, n=1):
             self.n += n

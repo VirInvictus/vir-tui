@@ -10,6 +10,7 @@ screen or boots a one-shot curses wrapper; every curses surface degrades to
 plain text when curses or a TTY is missing. Stdlib only."""
 
 import io
+import math
 import os
 import sys
 import time
@@ -302,6 +303,12 @@ def prompt_float(
         except ValueError:
             prompt = f"{label} (not a number, try again)"
             continue
+        if not math.isfinite(val):
+            # nan/inf/-inf parse as floats and slip past one-sided bounds
+            # (every comparison with nan is False), so they must be
+            # rejected before the range checks (#6).
+            prompt = f"{label} (not a number, try again)"
+            continue
         if lo is not None and hi is not None and not lo <= val <= hi:
             prompt = f"{label} (must be between {lo:g} and {hi:g})"
             continue
@@ -321,6 +328,12 @@ def prompt_path(label: str, default: str = "", *, must_exist: bool = True) -> st
     prompt = label
     while True:
         raw = ask(prompt, default)
+        if not raw.strip():
+            # abspath("") is os.getcwd(), which always exists, so a bare
+            # Enter with no default used to silently return the working
+            # directory (#6).
+            flash("Path cannot be empty")
+            continue
         path = os.path.abspath(os.path.expanduser(raw))
         if not must_exist or os.path.exists(path):
             return path
@@ -330,9 +343,15 @@ def prompt_path(label: str, default: str = "", *, must_exist: bool = True) -> st
 
 
 def confirm(label: str, default: bool = False, *, danger: bool = False) -> bool:
-    """Yes/no gate worded for destructive actions: ``danger`` prefixes the
-    label and defaults to No, so a bare Enter never destroys anything."""
+    """Yes/no gate worded for destructive actions. ``danger`` prefixes the
+    label, forces the safe No default regardless of ``default``, and
+    approves only an explicit y/yes: bare Enter and words that merely
+    start with y ("yesterday") cannot authorize anything (#11). Ordinary
+    prompts keep the caller's default and the lenient starts-with-y
+    reading."""
     text = f"DANGER: {label}" if danger else label
+    if danger:
+        return ask(text, "N").strip().lower() in ("y", "yes")
     return ask_yn(text, "y" if default else "N")
 
 
@@ -757,6 +776,7 @@ class ProgressBox:
         self._last_draw = 0.0
         self._closed = False
         self._dirty = False
+        self._ended_line = False  # the text fallback's line is terminated
         self.draw()
 
     def set_description(self, desc: str) -> None:
@@ -779,21 +799,29 @@ class ProgressBox:
 
     def close(self) -> None:
         """Release the display. The session screen is the session's to tear
-        down (the next menu redraw erases the box); the text fallback just
-        ends its in-place line. A run that ended short of total still gets
-        its throttled final state drawn, so the box never closes on a stale
-        count."""
+        down (the next menu redraw erases the box); the text fallback ends
+        its in-place line with exactly one newline (draw() used to emit one
+        on completion AND close() another, #7). A run that ended short of
+        total still gets its throttled final state drawn, so the box never
+        closes on a stale count."""
         if self._closed:
             return
         self._closed = True
         if self._dirty:
             self.draw()
-        if _SCREEN is None and sys.stdout.isatty():
+        out = sys.stdout
+        if (
+            _SCREEN is None
+            and out is not None
+            and out.isatty()
+            and not self._ended_line
+        ):
             try:
-                sys.stdout.write("\n")
-                sys.stdout.flush()
+                out.write("\n")
+                out.flush()
             except OSError:
                 pass
+            self._ended_line = True
 
     def __enter__(self) -> Self:
         return self
@@ -802,7 +830,11 @@ class ProgressBox:
         self.close()
 
     def _text_line(self) -> str:
-        percent = self.current / max(1, self.total)
+        # Clamped: an over-budget total (current > total) used to draw a bar
+        # wider than bar_len (#7). total == 0 reads as 0% until close.
+        percent = (
+            min(1.0, max(0.0, self.current / self.total)) if self.total > 0 else 0.0
+        )
         bar_len = 30
         filled = int(bar_len * percent)
         bar = _glyph("block") * filled + _glyph("block_light") * (bar_len - filled)
@@ -818,8 +850,9 @@ class ProgressBox:
             if scr is not None:
                 self._draw_curses(scr)
             elif sys.stdout.isatty():
-                end = "\n" if self.current >= self.total else ""
-                sys.stdout.write("\r" + self._text_line() + end)
+                # Erase to end-of-line so a shorter description cannot leave
+                # residue; the single terminating newline belongs to close().
+                sys.stdout.write("\r" + self._text_line() + "\033[K")
                 sys.stdout.flush()
         except Exception:
             # curses.error, or curses missing entirely: progress is cosmetic.
@@ -849,7 +882,11 @@ class ProgressBox:
             s, y + 2, bx, inner, _glyph("join_l"), _glyph("hline"), _glyph("join_r"), fa
         )
 
-        percent = self.current / max(1, self.total)
+        # Same clamp as _text_line: an oversized bar pushed the percent
+        # readout off the box's right border (#7).
+        percent = (
+            min(1.0, max(0.0, self.current / self.total)) if self.total > 0 else 0.0
+        )
         bar_len = inner - 10
         filled = int(bar_len * percent)
         bar = _glyph("block") * filled + _glyph("block_light") * (bar_len - filled)
@@ -1235,7 +1272,11 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
                 stdscr, y, hx, hints, curses.color_pair(_CP_HINT) | curses.A_DIM
             )
 
-            cursor_x = bx + 4 + min(_cell_width(display), max_input)
+            # The cursor tracks the visible tail (which carries an ellipsis
+            # and drops straddling wide characters), not the full buffer
+            # capped at max_input: those disagree by a cell whenever the
+            # tail drops a wide character (#6).
+            cursor_x = bx + 4 + _cell_width(visible)
             try:
                 stdscr.move(input_y, min(cursor_x, bx + BOX_W - 2))
             except curses.error:
@@ -1244,8 +1285,10 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
 
             key = stdscr.get_wch()
             if key in (curses.KEY_ENTER, 10, 13, "\n", "\r"):
-                result = "".join(buf).strip()
-                return result if result else (default or "")
+                # buf starts pre-filled with the default, so bare Enter
+                # still returns it; an explicit clear (Ctrl-U, backspace)
+                # really clears instead of resurrecting the default (#6).
+                return "".join(buf).strip()
             elif key in (27, "\x1b"):
                 return None  # Esc cancels; it must never launch with defaults
             elif key in (curses.KEY_BACKSPACE, 127, 8, "\x7f", "\x08"):
@@ -1332,9 +1375,29 @@ def build_fallback(
     aliases: dict[str, tuple[int, int] | None] | None = None,
     letter_keys: dict[str, tuple[str, tuple[int, int] | str | None]] | None = None,
 ) -> tuple[list[tuple[str, list[str]]], dict[str, Any], int]:
+    """Build the text-fallback menu. Shortcut keys are normalized
+    (stripped, lowercased) at registration, matching the lowercasing the
+    text input applies: a literal-uppercase registration used to display a
+    shortcut it could never match, and two actions sharing a key silently
+    shadowed the first (#10). Conflicting targets raise ValueError before
+    anything is displayed; repeats mapping to the same target are aliases,
+    not collisions, and an empty key stays registered as the bare-Enter
+    answer (lattice's submenu "" alias uses it)."""
     aliases = aliases or {}
     letter_keys = letter_keys or {}
-    mapping = dict(aliases)
+    mapping: dict[str, Any] = {}
+
+    def _claim(raw_key: str, target: Any, label: str) -> None:
+        key = raw_key.strip().lower()
+        if key in mapping and mapping[key] != target:
+            raise ValueError(
+                f"shortcut {raw_key!r} for {label!r} collides with another "
+                f"action already mapped to {key!r}"
+            )
+        mapping[key] = target
+
+    for raw_key, target in aliases.items():
+        _claim(raw_key, target, f"alias {raw_key!r}")
     display = []
     n = 0
     for si, (hdr, items) in enumerate(sections):
@@ -1344,17 +1407,17 @@ def build_fallback(
             letter = letter_keys.get(clean)
             if letter is not None:
                 key, target = letter
-                if key.isdigit():
+                if key.strip().isdigit():
                     raise ValueError(
                         f"letter key {key!r} for {clean!r} collides with the "
                         "auto-generated numbers; pick a non-digit key"
                     )
                 rows.append(f"{key}) {clean}")
-                mapping[key] = (si, ii) if target == "self" else target
+                _claim(key, (si, ii) if target == "self" else target, clean)
             else:
                 n += 1
                 rows.append(f"{n}) {clean}")
-                mapping[str(n)] = (si, ii)
+                _claim(str(n), (si, ii), clean)
         display.append((hdr, rows))
     return display, mapping, n
 
@@ -1623,7 +1686,9 @@ def tui_page(title: str, content: str) -> None:
                 top = last_top
             elif key == "/":
                 got = _tui_prompt_str("Search", query)
-                if got is not None and got.strip():
+                if got is None:
+                    pass  # Esc keeps the current query
+                elif got.strip():
                     query = got.strip()
                     match_count = sum(
                         1 for ln in lines if query.casefold() in ln.casefold()
@@ -1632,6 +1697,12 @@ def tui_page(title: str, content: str) -> None:
                     match_cur = hit
                     if hit is not None:
                         top = hit
+                else:
+                    # An explicitly emptied prompt clears the search (#6):
+                    # Ctrl-U + Enter used to silently keep the old query.
+                    query = ""
+                    match_count = 0
+                    match_cur = None
             elif key == "n" and query and lines:
                 # Wrap modulo the line count so the last line's matches are
                 # reachable and the first line's are re-reachable (#1).

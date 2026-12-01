@@ -101,13 +101,18 @@ def test_confirm_wording_and_default(monkeypatch):
         calls.append((label, default))
         return default.lower().startswith("y")
 
+    def fake_ask(label, default):
+        calls.append((label, default))
+        return (default or "").lower()  # the danger path reads exact tokens
+
     monkeypatch.setattr(menu, "ask_yn", fake_ask_yn)
+    monkeypatch.setattr(menu, "ask", fake_ask)
     assert menu.confirm("Permanently delete book 7", danger=True) is False
     assert calls[-1][0].startswith("DANGER: ")
-    assert calls[-1][1] == "N"
+    assert calls[-1][1] == "N"  # danger forces the safe default
     assert menu.confirm("Keep going", default=True) is True
     assert calls[-1][0] == "Keep going"
-    assert calls[-1][1] == "y"
+    assert calls[-1][1] == "y"  # ordinary keeps the caller's default
 
 
 def test_interactive_session_closes_and_degrades(monkeypatch):
@@ -1143,3 +1148,231 @@ def test_pager_title_truncates_inside_the_border(monkeypatch, one_shot_screen):
     # 80 columns, 4-cell body: content_w = 46, bx = 17; nothing may pass
     # the right corner at bx + content_w.
     assert ends and max(ends) <= 17 + 46
+
+
+# --- Input safety (2.5.3, #6/#7/#10/#11) -------------------------------------
+
+
+def test_confirm_danger_needs_an_explicit_yes(monkeypatch):
+    # danger only used to reword the label: default=True still approved a
+    # bare Enter, and any input starting with y ("yesterday") approved with
+    # the safe default (#11).
+    seen_labels = []
+    answers = iter([""])
+
+    def fake_ask(label, default):
+        seen_labels.append(label)
+        return next(answers)
+
+    monkeypatch.setattr(menu, "ask", fake_ask)
+    assert menu.confirm("Apply?", default=True, danger=True) is False
+    assert seen_labels == ["DANGER: Apply?"]  # the safe default, not "y"
+
+    answers = iter(["yesterday"])
+    monkeypatch.setattr(menu, "ask", lambda label, default: next(answers))
+    assert menu.confirm("Apply?", danger=True) is False
+
+    answers = iter(["y"])
+    monkeypatch.setattr(menu, "ask", lambda label, default: next(answers))
+    assert menu.confirm("Apply?", danger=True) is True
+
+    answers = iter(["YES"])
+    monkeypatch.setattr(menu, "ask", lambda label, default: next(answers))
+    assert menu.confirm("Apply?", danger=True) is True
+
+
+def test_confirm_ordinary_keeps_default_and_lenient_reading(monkeypatch):
+    # Bare Enter through the real text prompt picks up the caller's
+    # default; a word merely starting with y still reads as yes (lenient,
+    # unlike danger mode).
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    assert menu.confirm("Continue?", default=True) is True
+
+    monkeypatch.setattr("builtins.input", lambda prompt: "yesterday")
+    assert menu.confirm("Continue?", default=False) is True
+
+
+def test_prompt_float_rejects_non_finite(monkeypatch):
+    # float("nan")/float("inf") parsed fine and slipped past one-sided
+    # bounds, so prompt_float could hand back NaN/Inf (#6).
+    seen = []
+    answers = iter(["nan", "inf", "-inf", "3.5"])
+
+    def fake_ask(label, default):
+        seen.append(label)
+        return next(answers)
+
+    monkeypatch.setattr(menu, "ask", fake_ask)
+    assert menu.prompt_float("Rating", 1.0, lo=0.0) == 3.5
+    assert len(seen) == 4
+    assert all("not a number" in s for s in seen[1:])
+
+
+def test_prompt_path_reprompts_on_blank_enter(monkeypatch, tmp_path):
+    # Bare Enter with no default used to resolve abspath("") == cwd, which
+    # always exists, and silently return it (#6).
+    target = tmp_path / "real.txt"
+    target.write_text("x")
+    answers = iter(["", str(target)])
+    monkeypatch.setattr(menu, "ask", lambda label, default: next(answers))
+    flashed = []
+    monkeypatch.setattr(menu, "flash", lambda msg: flashed.append(msg))
+    got = menu.prompt_path("Path", default="", must_exist=True)
+    assert got == str(target)
+    assert flashed and "empty" in flashed[0]
+
+
+def test_tui_prompt_ctrl_u_clears_the_default(monkeypatch, one_shot_screen):
+    # The field starts pre-filled with the default, so returning
+    # `result or default` resurrected the default after an explicit clear;
+    # Ctrl-U + Enter must really clear (#6).
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+
+    one_shot_screen.keys = iter(["\r"])
+    assert menu._tui_prompt_str("Search", "old_query") == "old_query"
+
+    one_shot_screen.keys = iter(["\x15", "\r"])
+    assert menu._tui_prompt_str("Search", "old_query") == ""
+
+
+def test_pager_search_clears_on_an_emptied_prompt(monkeypatch, one_shot_screen):
+    # Ctrl-U + Enter at the pager's "/" prompt used to silently keep the
+    # old query (#6).
+    one_shot_screen.keys = iter(["/", "/", "q"])
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    prompts = iter(["needle", ""])
+
+    def fake_prompt(label, default):
+        return next(prompts)
+
+    monkeypatch.setattr(menu, "_tui_prompt_str", fake_prompt)
+    menu.tui_page("T", "needle in line one\nnothing here")
+    # The live search frames carry the "line i/N · M matches" indicator;
+    # after the emptied prompt clears the query the hints drop back to the
+    # base line, which has no "·" position marker.
+    hints = [t for _y, _x, t in one_shot_screen.drawn if "n/N Match" in t]
+    assert any("·" in t for t in hints)  # the search was live for a while
+    assert "·" not in hints[-1]  # then the emptied prompt cleared it
+
+
+def test_progress_bar_clamps_when_current_exceeds_total(monkeypatch):
+    # percent was unclamped, so an over-budget total drew a bar wider than
+    # bar_len (160%) and pushed the curses percent readout off the box (#7).
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    bar = menu.ProgressBox(5, "Work")
+    bar.current = 8
+    line = bar._text_line()
+    assert line.count(menu._glyph("block")) == 30  # bar_len, never more
+    assert "(100%)" in line and "160%" not in line
+
+
+def test_progress_emits_exactly_one_trailing_newline(monkeypatch):
+    # draw() wrote a newline on completion AND close() wrote another, so
+    # every finished bar left a blank line; total=0 even emitted one in
+    # __init__ (#7). The single terminating newline belongs to close().
+    writes = []
+
+    class _TtyOut:
+        def isatty(self):
+            return True
+
+        def write(self, s):
+            writes.append(s)
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    monkeypatch.setattr(menu.sys, "stdout", _TtyOut())
+
+    with menu.progress_box(2, "Scan") as bar:
+        bar.update(1)
+        bar.update(1)
+    assert "".join(writes).count("\n") == 1
+
+    writes.clear()
+    with menu.progress_box(5, "Slow") as bar:
+        bar.update(1)  # ends short of total: close still terminates once
+    assert "".join(writes).count("\n") == 1
+
+    writes.clear()
+    with menu.progress_box(0, "Nothing") as bar:
+        pass  # total == 0: no newline before any work happens
+    assert "".join(writes).count("\n") == 1
+
+
+def test_fallback_tqdm_supports_with_when_tqdm_missing(tmp_path):
+    # progress() hands back core.tqdm when tqdm is not installed, and the
+    # stub was not a context manager, so the documented `with` shape
+    # crashed with TypeError on stdlib-only installs (#7). This venv has
+    # real tqdm, so the stub runs in a child with the import forced to
+    # fail (a None sys.modules entry raises ImportError).
+    report = tmp_path / "report.txt"
+    code = (
+        "import sys\n"
+        "sys.modules['tqdm'] = None\n"
+        "from vir_tui import core\n"
+        "with core.tqdm(total=3, desc='W', disable=True) as bar:\n"
+        "    bar.update()\n"
+        "n_with = bar.n\n"
+        "it = core.tqdm(total=None, iterable=[1, 2, 3], disable=True)\n"
+        "listed = list(it)\n"
+        "with open(sys.argv[1], 'w') as fh:\n"
+        "    fh.write('%d|%s|%d\\n' % (n_with, listed, it.n))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(report)],
+        capture_output=True,
+        env=_child_env(),
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    n_with, listed, n_iter = report.read_text().strip().split("|")
+    assert (n_with, listed, n_iter) == ("1", "[1, 2, 3]", "3")
+
+
+def test_fallback_normalizes_uppercase_letter_keys(monkeypatch):
+    # Registration stored the literal key while input lowercases, so an
+    # uppercase shortcut displayed but could never match (#10).
+    display, mapping, max_n = menu.build_fallback(
+        [("Actions", ["Inspect", "Quit"])],
+        letter_keys={"Inspect": ("I", "self"), "Quit": ("q", None)},
+    )
+    assert mapping["i"] == (0, 0)
+    assert mapping["q"] is None
+    assert "I) Inspect" in display[0][1]  # the row keeps its display case
+
+    monkeypatch.setattr(menu, "_USE_CURSES", False)
+    monkeypatch.setattr("builtins.input", lambda prompt: "i")
+    got = menu.tui_select(
+        "Menu",
+        [("Actions", ["Inspect", "Quit"])],
+        letter_keys={"Inspect": ("I", "self"), "Quit": ("q", None)},
+    )
+    assert got == (0, 0)
+
+
+def test_fallback_rejects_conflicting_shortcuts():
+    # Two actions sharing a normalized key used to shadow the first
+    # silently while both rows displayed it (#10).
+    try:
+        menu.build_fallback(
+            [("Actions", ["Inspect", "Quit"])],
+            letter_keys={"Inspect": ("x", "self"), "Quit": ("X", None)},
+        )
+    except ValueError as exc:
+        assert "collide" in str(exc)
+    else:
+        raise AssertionError("conflicting shortcuts were accepted")
+
+
+def test_fallback_allows_same_target_repeats():
+    # An alias and a letter key agreeing on the same target are aliases,
+    # not collisions.
+    display, mapping, max_n = menu.build_fallback(
+        [("Actions", ["Inspect"])],
+        aliases={"i": (0, 0)},
+        letter_keys={"Inspect": ("I", "self")},
+    )
+    assert mapping["i"] == (0, 0)

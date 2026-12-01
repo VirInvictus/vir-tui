@@ -21,7 +21,7 @@ The full exported surface of `vir_tui`, with the contract each name carries. Eve
 
 ## Pager
 
-- **`tui_page(title, content)`** — scrollable, pannable pager for long text: arrows scroll, `←→` pan (8 columns), `/` search with `n`/`N` match jumping (wrap-around; navigation continues from the last matched line, so manual scrolling never makes a hit unreachable and the final viewport's matches wrap), matched spans highlighted (panned lines keep highlight and indicator cells aligned), and a `line i/N · M matches` indicator in the hints; `g`/`G` top/bottom, mouse wheel pages, `q`/Esc/Enter closes. Long titles truncate to the frame. Tab stops expand; `\r` and `\x00` frames are stripped. Without curses: prints and pauses.
+- **`tui_page(title, content)`** — scrollable, pannable pager for long text: arrows scroll, `←→` pan (8 columns), `/` search with `n`/`N` match jumping (wrap-around; navigation continues from the last matched line, so manual scrolling never makes a hit unreachable and the final viewport's matches wrap; an emptied prompt clears the search), matched spans highlighted (panned lines keep highlight and indicator cells aligned), and a `line i/N · M matches` indicator in the hints; `g`/`G` top/bottom, mouse wheel pages, `q`/Esc/Enter closes. Long titles truncate to the frame. Tab stops expand; `\r` and `\x00` frames are stripped. Without curses: prints and pauses.
 
 ## Progress
 
@@ -33,13 +33,13 @@ The full exported surface of `vir_tui`, with the contract each name carries. Eve
 
 All raise **`CancelledError`** when the user cancels (Esc in the TUI, Ctrl-C/EOF at a text prompt), except `_prompt_str`-shaped internals. A multi-prompt handler aborts as one unit.
 
-- **`ask(label, default)`** — one string prompt; returns the entered value (default on bare Enter).
+- **`ask(label, default)`** — one string prompt; returns the entered value (default on bare Enter). The curses prompt starts pre-filled with the default, and explicitly clearing it (Ctrl-U, backspace) returns `""` rather than resurrecting the default.
 - **`ask_yn(label, default="N")`** — yes/no.
-- **`confirm(label, default=False, *, danger=False)`** — yes/no gate for destructive actions; `danger` prefixes the label and defaults to No, so a bare Enter never destroys anything.
+- **`confirm(label, default=False, *, danger=False)`** — yes/no gate for destructive actions; `danger` prefixes the label, forces the safe No default regardless of `default`, and approves only an explicit `y`/`yes`, so neither bare Enter nor a word that merely starts with y can authorize anything. Ordinary prompts keep the caller's default and the lenient starts-with-y reading.
 - **`prompt_int(label, default)`** — re-asks until numeric.
-- **`prompt_float(label, default, lo=None, hi=None)`** — re-asks with a reason on non-numeric or out-of-range input.
+- **`prompt_float(label, default, lo=None, hi=None)`** — re-asks with a reason on non-numeric (including NaN/Inf) or out-of-range input.
 - **`prompt_out(label, default)`** — output path: expands `~`, stays relative otherwise.
-- **`prompt_path(label, default="", *, must_exist=True)`** — absolute path prompt with a built-in existence loop.
+- **`prompt_path(label, default="", *, must_exist=True)`** — absolute path prompt with a built-in existence loop; blank input re-prompts instead of silently resolving to the working directory.
 - **`out_note(path)`** — "Report written to ..." footer text, or `""`.
 - **`notify(msg)`** — a notice the user must see before the next menu redraw (paged in curses, printed in text).
 - **`flash(msg)`** — a one-line status notice on the hints row; any key dismisses it. For acknowledgements whose weight does not justify `notify()`'s full-screen pager. Prints in text mode.
@@ -60,4 +60,4 @@ All raise **`CancelledError`** when the user cancels (Esc in the TUI, Ctrl-C/EOF
 
 - **`color(text, code)`**, **`info(msg)`**, **`success(msg)`**, **`warn(msg)`**, **`error(msg)`**, **`dry_run(msg)`** — ANSI styling gated on `NO_COLOR` (per no-color.org: any non-empty value disables, an empty one keeps color) and TTY detection.
 - **`print_header(title)`**, **`print_summary(stats)`** — report framing.
-- **`tqdm`** — the real tqdm when the environment has it, a minimal stdlib stub otherwise (iteration counting, `update`/`close`/`set_description`, `write`; no context-manager protocol).
+- **`tqdm`** — the real tqdm when the environment has it, a minimal stdlib stub otherwise (iteration counting, `update`/`close`/`set_description`, `write`, and the context-manager protocol: `with` closes, matching `ProgressBox`, so `progress()` returns a workable bar either way).
