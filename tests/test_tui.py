@@ -1449,3 +1449,192 @@ def test_match_lines_folded_param_matches_the_plain_helper():
             fast = menu._match_lines(lines, "ALPHA", start, reverse, folded=folded)
             assert plain == fast
     assert menu._match_lines(lines, "zz", 0, folded=folded) is None
+
+
+# --- Theme presets (2.6.0, #12) ----------------------------------------------
+
+
+def test_available_themes_lists_the_presets():
+    assert menu.available_themes() == ("default", "hacker")
+    assert vir_tui.available_themes() == ("default", "hacker")
+
+
+def test_configure_theme_rejects_unknown_presets():
+    try:
+        menu.configure_theme(preset="nope")
+    except ValueError as exc:
+        assert "nope" in str(exc)
+    else:
+        raise AssertionError("unknown preset accepted")
+
+
+def test_hacker_preset_applies_pairs_glyphs_and_cli_theme(monkeypatch):
+    class _TtyOut:
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(core.sys, "stdout", _TtyOut())
+    monkeypatch.delenv("VIR_TUI_THEME", raising=False)
+    menu._PAIR_OVERRIDES.clear()
+    menu._GLYPHS.clear()
+    try:
+        menu.configure_theme(preset="hacker")
+        assert menu._glyph("tl") == "┏"
+        assert menu._PAIR_OVERRIDES["selected"] == (
+            menu.curses.COLOR_BLACK,
+            menu.curses.COLOR_GREEN,
+        )
+        assert core._active_theme() == "hacker"
+        assert core.info("hi") == core.color("[>>] hi", core.GREEN_BRIGHT)
+
+        menu.configure_theme(preset="default")
+        assert menu._glyph("tl") == "╔"
+        assert menu._PAIR_OVERRIDES == {}
+        assert core._active_theme() == "default"
+        assert core.info("hi") == core.color("ℹ hi", core.CYAN)
+    finally:
+        menu._PAIR_OVERRIDES.clear()
+        menu._GLYPHS.clear()
+        core._set_cli_theme(None)
+        menu._EXPLICIT_PRESET = None
+
+
+def test_preset_and_explicit_overrides_combine_atomically():
+    menu._PAIR_OVERRIDES.clear()
+    menu._GLYPHS.clear()
+    try:
+        menu.configure_theme(preset="hacker", glyphs={"pointer": ">"})
+        assert menu._glyph("pointer") == ">"  # explicit override wins
+        assert menu._glyph("tl") == "┏"  # preset fills the rest
+        assert menu._PAIR_OVERRIDES["frame"] == (
+            menu.curses.COLOR_GREEN,
+            -1,
+        )
+    finally:
+        menu._PAIR_OVERRIDES.clear()
+        menu._GLYPHS.clear()
+        core._set_cli_theme(None)
+        menu._EXPLICIT_PRESET = None
+
+
+def test_hacker_cli_styling_gates_like_the_default(monkeypatch):
+    class _TtyOut:
+        def isatty(self):
+            return True
+
+    class _PipeOut:
+        def isatty(self):
+            return False
+
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    monkeypatch.delenv("VIR_TUI_THEME", raising=False)
+    core._set_cli_theme("hacker")
+    try:
+        # A TTY: themed prefixes, colored.
+        monkeypatch.setattr(core.sys, "stdout", _TtyOut())
+        assert core.info("hi") == core.color("[>>] hi", core.GREEN_BRIGHT)
+        assert core.success("ok") == core.color(
+            "[OK] ok", core.BOLD + core.GREEN_BRIGHT
+        )
+        assert core.warn("w") == core.color("[!!] w", core.BOLD + core.YELLOW_BRIGHT)
+        assert core.error("e") == core.color("[ERR] e", core.BOLD + core.RED_BRIGHT)
+        assert core.dry_run("d") == f"{core.color('[SIM]', core.YELLOW_BRIGHT)} d"
+
+        # Piped: plain, but the themed prefixes keep the machine-readable shape.
+        monkeypatch.setattr(core.sys, "stdout", _PipeOut())
+        assert core.info("hi") == "[>>] hi"
+        assert core.success("ok") == "[OK] ok"
+
+        # NO_COLOR=1: plain too.
+        monkeypatch.setattr(core.sys, "stdout", _TtyOut())
+        monkeypatch.setenv("NO_COLOR", "1")
+        assert core.info("hi") == "[>>] hi"
+
+        # A live curses surface: plain.
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        monkeypatch.setattr(menu, "_SCREEN", object())
+        assert core.info("hi") == "[>>] hi"
+    finally:
+        monkeypatch.setattr(menu, "_SCREEN", None)
+        core._set_cli_theme(None)
+        menu._EXPLICIT_PRESET = None
+
+
+def test_default_theme_output_is_byte_identical(monkeypatch):
+    class _TtyOut:
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(core.sys, "stdout", _TtyOut())
+    monkeypatch.delenv("VIR_TUI_THEME", raising=False)
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    assert core.info("hi") == core.color("ℹ hi", core.CYAN)
+    assert core.success("ok") == core.color("✓ ok", core.GREEN)
+    assert core.warn("w") == core.color("⚠ w", core.YELLOW)
+    assert core.error("e") == core.color("✗ e", core.RED)
+    assert core.dry_run("d") == f"{core.color('[DRY]', core.YELLOW)} d"
+
+
+def test_env_theme_selects_without_host_code(monkeypatch, one_shot_screen):
+    # VIR_TUI_THEME=hacker themes the CLI and seeds the curses glyphs at
+    # boot; an unknown value falls back safely to default (#12).
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    monkeypatch.setenv("VIR_TUI_THEME", "hacker")
+    assert core._active_theme() == "hacker"
+
+    menu._GLYPHS.clear()
+    one_shot_screen.keys = iter(["q"])
+    assert menu._tui_select("T", [("S", ["a"])]) is None
+    assert menu._glyph("tl") == "┏"  # seeded at boot
+    menu._GLYPHS.clear()
+
+    monkeypatch.setenv("VIR_TUI_THEME", "nope")
+    assert core._active_theme() == "default"
+    one_shot_screen.keys = iter(["q"])
+    assert menu._tui_select("T", [("S", ["a"])]) is None
+    assert menu._glyph("tl") == "╔"  # unknown env: safe fallback
+
+
+def test_explicit_preset_wins_over_the_env(monkeypatch):
+    monkeypatch.setenv("VIR_TUI_THEME", "hacker")
+    core._set_cli_theme("default")
+    try:
+        assert core._active_theme() == "default"
+    finally:
+        core._set_cli_theme(None)
+        menu._EXPLICIT_PRESET = None
+
+
+def test_hacker_header_and_summary_shapes(monkeypatch):
+    # Real tqdm.write lands on sys.stdout, so a TTY sink with a write()
+    # captures the banners directly.
+    writes: list[str] = []
+
+    class _TtyOut:
+        def isatty(self):
+            return True
+
+        def write(self, s):
+            writes.append(s)
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(core.sys, "stdout", _TtyOut())
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    core._set_cli_theme("hacker")
+    try:
+        core.print_header("SYS")
+        assert any("╔" in s and "[ SYS ]" in s and "╗" in s for s in writes)
+        assert any("╚" in s and "╝" in s for s in writes)
+
+        core.print_summary({"done": 3, "skipped": 0})
+        joined = "".join(writes)
+        assert "[ READOUT ]" in joined
+        # Nonzero counters highlight; zero ones stay plain.
+        assert "done: " + core.color("3", core.GREEN_BRIGHT) in joined
+        assert "skipped: 0" in joined
+    finally:
+        core._set_cli_theme(None)
+        menu._EXPLICIT_PRESET = None

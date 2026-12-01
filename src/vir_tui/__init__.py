@@ -21,6 +21,7 @@ from .menu import (
     FALLBACK,
     INVALID,
     ProgressBox,
+    available_themes,
     configure_theme,
     confirm,
     interactive_session,

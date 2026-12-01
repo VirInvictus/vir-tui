@@ -77,6 +77,31 @@ CYAN = "\033[36m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
 
+# Bright variants the hacker preset's readout uses.
+GREEN_BRIGHT = "\033[92m"
+YELLOW_BRIGHT = "\033[93m"
+RED_BRIGHT = "\033[91m"
+GREEN_DIM = "\033[2;32m"
+
+# CLI theme state: menu.configure_theme pins an explicit preset (including
+# "default", which overrides the environment); without a pin, VIR_TUI_THEME
+# selects per call. Anything but "hacker" renders the default shapes (#12).
+_EXPLICIT_THEME: str | None = None
+
+
+def _set_cli_theme(name: str | None) -> None:
+    """Pinned by menu.configure_theme: an explicit preset wins over
+    VIR_TUI_THEME; None hands control back to the environment."""
+    global _EXPLICIT_THEME
+    _EXPLICIT_THEME = name
+
+
+def _active_theme() -> str:
+    """The CLI theme in effect. An unknown VIR_TUI_THEME value falls back
+    to "default" so a typo can never crash a CLI (#12)."""
+    name = _EXPLICIT_THEME or os.environ.get("VIR_TUI_THEME") or "default"
+    return name if name == "hacker" else "default"
+
 
 def _use_color() -> bool:
     # NO_COLOR per no-color.org: any non-empty value disables color, an
@@ -97,32 +122,62 @@ def color(text: str, code: str) -> str:
 
 
 def info(msg: str) -> str:
+    if _active_theme() == "hacker":
+        return color(f"[>>] {msg}", GREEN_BRIGHT)
     return color(f"ℹ {msg}", CYAN)
 
 
 def success(msg: str) -> str:
+    if _active_theme() == "hacker":
+        return color(f"[OK] {msg}", BOLD + GREEN_BRIGHT)
     return color(f"✓ {msg}", GREEN)
 
 
 def warn(msg: str) -> str:
+    if _active_theme() == "hacker":
+        return color(f"[!!] {msg}", BOLD + YELLOW_BRIGHT)
     return color(f"⚠ {msg}", YELLOW)
 
 
 def error(msg: str) -> str:
+    if _active_theme() == "hacker":
+        return color(f"[ERR] {msg}", BOLD + RED_BRIGHT)
     return color(f"✗ {msg}", RED)
 
 
 def dry_run(msg: str) -> str:
+    if _active_theme() == "hacker":
+        return f"{color('[SIM]', YELLOW_BRIGHT)} {msg}"
     return f"{color('[DRY]', YELLOW)} {msg}"
 
 
 def print_header(title: str) -> None:
+    if _active_theme() == "hacker":
+        # A dim-green scanline frame around a bright-green readout label;
+        # the title stays visible even when a long label eats the rails.
+        inner = f"[ {title} ]"
+        fill = max(2, 60 - len(inner) - 2)
+        left = fill // 2
+        right = fill - left
+        tqdm.write(color(f"\n╔{'═' * left}{inner}{'═' * right}╗", GREEN_DIM))
+        tqdm.write(color(f"{title.center(60)}", BOLD + GREEN_BRIGHT))
+        tqdm.write(color(f"╚{'═' * (60 - 2)}╝", GREEN_DIM))
+        return
     tqdm.write(color(f"\n{'=' * 60}", BOLD))
     tqdm.write(color(f"{title}", BOLD + CYAN))
     tqdm.write(color(f"{'=' * 60}", BOLD))
 
 
 def print_summary(stats: dict[str, object]) -> None:
+    if _active_theme() == "hacker":
+        tqdm.write(color("\n[ READOUT ]", GREEN_DIM))
+        for k, v in stats.items():
+            if isinstance(v, int) and v > 0:
+                tqdm.write(f"  {k}: {color(str(v), GREEN_BRIGHT)}")
+            else:
+                tqdm.write(f"  {k}: {v}")
+        tqdm.write(color("[ /READOUT ]\n", GREEN_DIM))
+        return
     tqdm.write(color("\n--- SUMMARY ---", BOLD))
     for k, v in stats.items():
         if isinstance(v, int) and v > 0:

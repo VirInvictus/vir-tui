@@ -29,6 +29,7 @@ try:
 except ImportError:
     HAVE_CURSES = False
 
+from . import core
 from .core import tqdm
 
 # =====================================
@@ -79,6 +80,7 @@ def _with_screen(fn):
     def _boot(stdscr):
         global _SCREEN, _CURSES_TOUCHED
         _CURSES_TOUCHED = True
+        _seed_env_theme()
         _init_tui_colors()
         _enable_mouse()
         # Publish the one-shot screen for the wrapper's duration: a nested
@@ -114,6 +116,7 @@ def open_screen():
         curses.noecho()
         curses.cbreak()
         stdscr.keypad(True)
+        _seed_env_theme()
         _init_tui_colors()
         _enable_mouse()
         _SCREEN = stdscr
@@ -487,6 +490,31 @@ CP_HINT = _CP_HINT
 _PAIR_NAMES = ("frame", "title", "header", "item", "selected", "hint")
 _PAIR_OVERRIDES: dict[str, tuple[int, int]] = {}
 
+# The built-in look, as a map so theme presets can key off it.
+_BUILTIN_PAIRS: dict[str, tuple[int, int]] = {}
+
+
+def _builtin_pairs() -> dict[str, tuple[int, int]]:
+    if not _BUILTIN_PAIRS:
+        # curses' color constants are fixed integers (black 0, green 2,
+        # cyan 3); the literals keep the presets importable on
+        # curses-less interpreters.
+        c = curses.COLOR_CYAN if HAVE_CURSES else 3
+        k = curses.COLOR_BLACK if HAVE_CURSES else 0
+        w = curses.COLOR_WHITE if HAVE_CURSES else 7
+        _BUILTIN_PAIRS.update(
+            {
+                "frame": (c, -1),
+                "title": (w, -1),
+                "header": (curses.COLOR_YELLOW if HAVE_CURSES else 3, -1),
+                "item": (w, -1),
+                "selected": (k, c),
+                "hint": (w, -1),
+            }
+        )
+    return _BUILTIN_PAIRS
+
+
 _GLYPH_DEFAULTS = {
     "tl": "╔",
     "tr": "╗",
@@ -505,14 +533,97 @@ _GLYPH_DEFAULTS = {
 }
 _GLYPHS: dict[str, str] = {}
 
+# Named presets (issue #12): a host picks a whole look instead of
+# hand-building pair/glyph maps. Pairs use the fixed curses integer ids
+# so the map builds on curses-less interpreters too.
+_THEME_PRESETS: dict[str, dict[str, dict]] = {
+    "default": {"color_pairs": {}, "glyphs": {}},
+    "hacker": {
+        "color_pairs": {
+            "frame": (2, -1),
+            "title": (2, -1),
+            "header": (3, -1),
+            "item": (2, -1),
+            "selected": (0, 2),
+            "hint": (2, -1),
+        },
+        "glyphs": {
+            "tl": "┏",
+            "tr": "┓",
+            "bl": "┗",
+            "br": "┛",
+            "join_l": "┠",
+            "join_r": "┨",
+            "soft_l": "┝",
+            "soft_r": "┥",
+            "hline": "━",
+            "hline_light": "┄",
+            "vline": "┃",
+            "pointer": "▸",
+            "block": "▓",
+            "block_light": "░",
+        },
+    },
+}
+
+# Set by configure_theme(preset=...): an explicit preset (including
+# "default") overrides VIR_TUI_THEME for both the curses widgets and the
+# core CLI styling.
+_EXPLICIT_PRESET: str | None = None
+
+
+def _env_theme() -> str:
+    """The environment-selected preset: VIR_TUI_THEME names one of
+    available_themes(); an unknown value falls back to "default" so a
+    typo can never crash a CLI (#12)."""
+    name = os.environ.get("VIR_TUI_THEME") or "default"
+    return name if name in _THEME_PRESETS else "default"
+
+
+def available_themes() -> tuple[str, ...]:
+    """Theme preset names configure_theme(preset=...) and VIR_TUI_THEME
+    accept, so a host can wire a --theme choice straight into argparse."""
+    return tuple(_THEME_PRESETS)
+
+
+def _seed_env_theme() -> None:
+    """Seed the environment-selected preset's glyph map (VIR_TUI_THEME)
+    for hosts that never call configure_theme. Runs at import and at every
+    curses boot; filling only names nothing has overridden keeps it
+    idempotent, and an explicit preset (even "default") always wins. Pair
+    overrides apply at the next color init, which layers them too."""
+    theme = _EXPLICIT_PRESET or _env_theme()
+    if theme == "default":
+        return
+    seed = _THEME_PRESETS[theme]["glyphs"]
+    _GLYPHS.update({k: v for k, v in seed.items() if k not in _GLYPHS})
+
+
+# Import-time seeding: the text fallback (box_menu) draws through _glyph()
+# without ever booting curses, so VIR_TUI_THEME must apply before any
+# widget runs, not just at screen boots.
+_seed_env_theme()
+
 
 def configure_theme(
     *,
+    preset: str | None = None,
     color_pairs: dict[str, tuple[int, int]] | None = None,
     glyphs: dict[str, str] | None = None,
 ) -> None:
     """Host-level theme remapping; call once at startup, before the first
     widget runs.
+
+    ``preset`` names a whole look from :func:`available_themes`
+    ("default" or "hacker"): its color pairs and glyphs apply and the core
+    CLI styling (``info``/``success``/... prefixes and banners) follows
+    it. ``color_pairs`` and ``glyphs`` then override individual keys on
+    top of the preset. Without a ``preset`` the maps update incrementally
+    as before, and VIR_TUI_THEME selects a preset for hosts that never
+    call this (an explicit preset, even "default", always wins). Unknown
+    names raise ValueError: a silent typo would leave a host's widgets
+    half-restyled. Everything is validated before anything is applied, so
+    a wrong-shaped entry cannot leave half a theme behind.
 
     ``color_pairs`` maps semantic pair names ("frame", "title", "header",
     "item", "selected", "hint") to ``(fg, bg)`` curses color constants
@@ -520,11 +631,12 @@ def configure_theme(
     initialization (the next screen open). ``glyphs`` maps glyph names
     ("tl", "tr", "bl", "br", "join_l", "join_r", "soft_l", "soft_r",
     "hline", "hline_light", "vline", "pointer", "block", "block_light") to
-    single characters, effective immediately. Unknown names raise
-    ValueError: a silent typo would leave a host's widgets half-restyled.
-    Values are validated before anything is applied, so a wrong-shaped
-    entry cannot leave half a theme behind.
+    single characters, effective immediately.
     """
+    if preset is not None and preset not in _THEME_PRESETS:
+        raise ValueError(
+            f"unknown theme preset {preset!r}; expected one of {sorted(_THEME_PRESETS)}"
+        )
     pairs = dict(color_pairs or {})
     for name, pair in pairs.items():
         if name not in _PAIR_NAMES:
@@ -558,9 +670,27 @@ def configure_theme(
             # Frame geometry assumes one-cell borders; the fill helper can
             # space a wide fill glyph out, corners and bars cannot (#9).
             raise ValueError(f"glyph {name!r} must be one display cell, got {ch!r}")
-    # Both maps validated: apply.
+    # All inputs validated: apply. A preset replaces the override maps
+    # (its own keys first, explicit keys on top); no preset updates
+    # incrementally, exactly as before.
+    if preset == "default":
+        _PAIR_OVERRIDES.clear()
+        _GLYPHS.clear()
+    elif preset is not None:
+        base = _THEME_PRESETS[preset]
+        _PAIR_OVERRIDES.clear()
+        _PAIR_OVERRIDES.update(base["color_pairs"])
+        _GLYPHS.clear()
+        _GLYPHS.update(base["glyphs"])
     _PAIR_OVERRIDES.update(pairs)
     _GLYPHS.update(glyph_overrides)
+    # The CLI styling follows an explicit preset. A call without one is a
+    # map tweak, so it must not silently unpin a preset a host chose
+    # earlier; only passing a preset (including "default") re-pins.
+    if preset is not None:
+        global _EXPLICIT_PRESET
+        _EXPLICIT_PRESET = preset
+        core._set_cli_theme(preset)
 
 
 def _glyph(name: str) -> str:
@@ -570,15 +700,12 @@ def _glyph(name: str) -> str:
 def _init_tui_colors() -> None:
     """Set up curses color pairs for the TUI menus. Non-fatal: a terminal
     without color support gets a monochrome TUI instead of a dead one.
-    configure_theme() overrides apply here."""
-    defaults = {
-        "frame": (curses.COLOR_CYAN, -1),
-        "title": (curses.COLOR_WHITE, -1),
-        "header": (curses.COLOR_YELLOW, -1),
-        "item": (curses.COLOR_WHITE, -1),
-        "selected": (curses.COLOR_BLACK, curses.COLOR_CYAN),
-        "hint": (curses.COLOR_WHITE, -1),
-    }
+    Layered: built-in defaults, then the effective theme's preset pairs
+    (an explicit configure_theme preset, else VIR_TUI_THEME), then
+    configure_theme() overrides."""
+    theme = _EXPLICIT_PRESET or _env_theme()
+    preset_pairs = _THEME_PRESETS.get(theme, {}).get("color_pairs", {})
+    defaults = {**_builtin_pairs(), **preset_pairs, **_PAIR_OVERRIDES}
     try:
         curses.start_color()
         curses.use_default_colors()
@@ -590,7 +717,7 @@ def _init_tui_colors() -> None:
             (_CP_SELECTED, "selected"),
             (_CP_HINT, "hint"),
         ):
-            fg, bg = _PAIR_OVERRIDES.get(name, defaults[name])
+            fg, bg = defaults[name]
             try:
                 curses.init_pair(cp, fg, bg)
             except curses.error:
