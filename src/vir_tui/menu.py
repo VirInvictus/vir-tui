@@ -34,7 +34,26 @@ from .core import tqdm
 # Session lifecycle
 # =====================================
 
-_USE_CURSES = HAVE_CURSES and sys.stdin.isatty()
+
+def _fd_is_tty(fd: int) -> bool:
+    """Whether a process descriptor is a terminal. Checked on the raw fd
+    rather than the sys.stdin/sys.stdout objects: curses draws on the
+    descriptor, so a Python-level stdout swap (capture_output,
+    contextlib.redirect_stdout) must not read as a piped terminal, and a
+    closed descriptor (which makes CPython set sys.stdout to None) must
+    degrade, never crash an import (#2/#3)."""
+    try:
+        return os.isatty(fd)
+    except OSError:
+        return False
+
+
+# One-shot widget boot permission: curses may engage the terminal only when
+# BOTH stdin and stdout descriptors are TTYs. stdout matters as much as
+# stdin: booting a one-shot (or a session) into a piped stdout used to write
+# screen-control bytes into the redirect. open_screen() enforces the same
+# rule, and tui_active() deliberately does NOT read this flag (#2/#3).
+_USE_CURSES = HAVE_CURSES and _fd_is_tty(0) and _fd_is_tty(1)
 
 # One persistent curses screen per interactive session. interactive_session
 # opens it once and every widget draws into it, so multi-prompt flows no
@@ -80,10 +99,13 @@ def open_screen():
     set). Returns the screen, or None when curses can't start on this
     terminal; the caller degrades the whole session to the text menu."""
     global _SCREEN, _USE_CURSES, _CURSES_TOUCHED
-    if not HAVE_CURSES:
+    if not HAVE_CURSES or not (_fd_is_tty(0) and _fd_is_tty(1)):
         # Same degrade contract as close_screen: touch nothing curses-shaped,
         # so the documented "returns None" path cannot crash on the unbound
-        # curses name (the except clause below never evaluates here).
+        # curses name (the except clause below never evaluates here). A
+        # non-TTY stdout descriptor must never see initscr's escape bytes
+        # (#2/#3), so text_mode() is flipped to agree with the None return.
+        _USE_CURSES = False
         return None
     try:
         _CURSES_TOUCHED = True
@@ -148,10 +170,13 @@ def text_mode() -> bool:
 
 def tui_active() -> bool:
     """True while a curses surface owns the terminal: a session screen is
-    open, or a one-shot widget is mid-run. Hosts gate their own ANSI
-    printing and progress handling on this instead of re-deriving the
-    check (the IN_TUI-style flags consumers used to carry)."""
-    return _USE_CURSES or _SCREEN is not None
+    open, or a one-shot widget is mid-run. Capability alone does not count:
+    curses being importable on a TTY is not an active TUI, and hosts gating
+    their own ANSI printing on this used to strip their own color in plain
+    interactive CLIs (#3). Hosts gate their ANSI printing and progress
+    handling here instead of re-deriving the check (the IN_TUI-style flags
+    consumers used to carry)."""
+    return _SCREEN is not None
 
 
 @contextmanager
@@ -826,8 +851,9 @@ def progress(total: int, desc: str = "") -> Any:
     session's screen while a TUI session is active, the sanctioned tqdm
     re-export (real tqdm when installed, the stub otherwise) in text mode.
     One call covers both halves of the IN_TUI-style dispatch hosts used to
-    hand-roll."""
-    if _USE_CURSES:
+    hand-roll. Gated on a live screen, not on curses capability: a plain
+    CLI in a terminal is a text-mode caller (#3)."""
+    if _SCREEN is not None:
         return progress_box(total, desc)
     return tqdm(total=total, desc=desc)
 

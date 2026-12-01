@@ -5,8 +5,8 @@ The full exported surface of `vir_tui`, with the contract each name carries. Eve
 ## Sessions
 
 - **`interactive_session()`** — context manager owning the curses screen lifecycle: opens the session (yielding the screen, or `None` when the terminal can't support one and the whole session degrades to text), always closes on exit, and re-raises `KeyboardInterrupt` after cleanup so hosts keep mapping it to exit code 130.
-- **`tui_active()`** — `True` while a curses surface owns the terminal (an open session, or a one-shot widget mid-run). Gate host-side ANSI printing and progress handling on it.
-- **`open_screen()`** — start the session screen manually. Returns the screen, or `None` when curses can't start (including on interpreters built without curses). Calling `interactive_session()` instead is almost always right.
+- **`tui_active()`** — `True` while a curses surface owns the terminal (an open session, or a one-shot widget mid-run). Capability alone does not count: curses being importable on a TTY is not an active TUI, so a plain interactive CLI reads `False`. Gate host-side ANSI printing and progress handling on it.
+- **`open_screen()`** — start the session screen manually. Returns the screen, or `None` when curses can't start (including on interpreters built without curses, and when stdin or stdout is not a TTY: curses never writes screen-control bytes into a redirect). Calling `interactive_session()` instead is almost always right.
 - **`close_screen()`** — end the session screen. Idempotent and safe after a mid-session degrade; a real session ending also flips `text_mode()` back to `True`.
 - **`session_screen()`** — the persistent curses screen an open session owns, else `None`. Publish it to host-drawn widgets.
 - **`text_mode()`** — `True` when the session runs without curses (no TTY, no curses module, or a mid-session degrade). Pick text-only affordances with it.
@@ -58,6 +58,6 @@ All raise **`CancelledError`** when the user cancels (Esc in the TUI, Ctrl-C/EOF
 
 ## Formatters (`vir_tui.core`, re-exported)
 
-- **`color(text, code)`**, **`info(msg)`**, **`success(msg)`**, **`warn(msg)`**, **`error(msg)`**, **`dry_run(msg)`** — ANSI styling gated on `NO_COLOR` and TTY detection.
+- **`color(text, code)`**, **`info(msg)`**, **`success(msg)`**, **`warn(msg)`**, **`error(msg)`**, **`dry_run(msg)`** — ANSI styling gated on `NO_COLOR` (per no-color.org: any non-empty value disables, an empty one keeps color) and TTY detection.
 - **`print_header(title)`**, **`print_summary(stats)`** — report framing.
 - **`tqdm`** — the real tqdm when the environment has it, a minimal stdlib stub otherwise (iteration counting, `update`/`close`/`set_description`, `write`; no context-manager protocol).

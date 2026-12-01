@@ -1,3 +1,10 @@
+import os
+import pty
+import select
+import subprocess
+import sys
+import time
+
 from vir_tui import core, menu
 
 import pytest
@@ -577,24 +584,28 @@ def test_reset_terminal_gates_on_curses_engagement(monkeypatch):
 # --- Session awareness, viewport, flash (2.5.0) ------------------------------------
 
 
-def test_tui_active_reflects_sessions_and_one_shots(monkeypatch):
-    monkeypatch.setattr(menu, "_USE_CURSES", False)
+def test_tui_active_requires_a_published_screen(monkeypatch):
+    # tui_active() means "a curses surface owns the terminal right now",
+    # not "curses could boot here": a plain interactive CLI (capability
+    # present, no screen open) used to read as active and strip its own
+    # ANSI color (#3).
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
     monkeypatch.setattr(menu, "_SCREEN", None)
     assert menu.tui_active() is False
 
-    monkeypatch.setattr(menu, "_USE_CURSES", True)
-    assert menu.tui_active() is True
-
     # Mid-one-shot: no session flag, but a screen is published.
-    monkeypatch.setattr(menu, "_USE_CURSES", False)
     monkeypatch.setattr(menu, "_SCREEN", object())
     assert menu.tui_active() is True
 
 
 def test_progress_factory_is_session_aware(monkeypatch):
-    monkeypatch.setattr(menu, "_USE_CURSES", False)
-    assert isinstance(menu.progress(5, "Work"), core.tqdm)
+    # Only a live session screen earns a ProgressBox; a plain CLI keeps
+    # the tqdm re-export even when curses could boot a one-shot (#3).
     monkeypatch.setattr(menu, "_USE_CURSES", True)
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    assert isinstance(menu.progress(5, "Work"), core.tqdm)
+
+    monkeypatch.setattr(menu, "_SCREEN", object())
     assert isinstance(menu.progress(5, "Work"), menu.ProgressBox)
 
 
@@ -613,6 +624,21 @@ def test_color_gates_on_an_active_tui(monkeypatch):
     assert core.color("x", core.RED).startswith("\033[")
 
     monkeypatch.setattr(menu, "_SCREEN", object())  # a one-shot is live
+    assert core.color("x", core.RED) == "x"
+
+
+def test_no_color_empty_string_keeps_color(monkeypatch):
+    # The no-color.org spec: an empty NO_COLOR="" must not disable color;
+    # any non-empty value does. Presence alone used to strip it (#3).
+    class _TtyOut:
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(core.sys, "stdout", _TtyOut())
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    monkeypatch.setenv("NO_COLOR", "")
+    assert core.color("x", core.RED).startswith("\033[")
+    monkeypatch.setenv("NO_COLOR", "1")
     assert core.color("x", core.RED) == "x"
 
 
@@ -709,3 +735,263 @@ def test_filter_menu_arrows_navigate_and_q_still_quits(monkeypatch, one_shot_scr
 
     one_shot_screen.keys = iter(["q"])
     assert menu._tui_select("Pick", [("Music", items)]) is None
+
+
+# --- Terminal safety: real descriptor combinations (2.5.1, #2/#3) ------------
+# The gating contract is about descriptors, so these tests drive real ones:
+# a child process with a genuine pty, wired per test. Mocks cannot see the
+# difference between "stdin is a TTY" and "stdout is a TTY".
+
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _child_env():
+    # NO_COLOR is stripped so the color tests observe the default gate; TERM
+    # gives a real curses database to boot into.
+    env = {k: v for k, v in os.environ.items() if k != "NO_COLOR"}
+    env["PYTHONPATH"] = os.path.join(_REPO_ROOT, "src")
+    env["TERM"] = "xterm-256color"
+    return env
+
+
+def test_pty_plain_cli_keeps_color_and_tqdm(tmp_path):
+    # A real both-TTY process with no session: tui_active() is False, the
+    # formatters keep their ANSI, and progress() hands out the tqdm
+    # re-export. Import-time capability used to read as "active" (#3). The
+    # child reports through a file: tqdm's construction bar owns stderr and
+    # would interleave with the report.
+    pytest.importorskip("pty")
+    master, slave = pty.openpty()
+    report = tmp_path / "report.txt"
+    try:
+        code = (
+            "import sys, vir_tui\n"
+            "ansi = chr(27) in vir_tui.info('hi')\n"
+            "bar = vir_tui.progress(5, 'x')\n"
+            "with open(sys.argv[1], 'w') as fh:\n"
+            "    fh.write('%s|%s|%s|%s\\n' % (ansi, type(bar).__name__,"
+            " vir_tui.tui_active(), vir_tui.text_mode()))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code, str(report)],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.DEVNULL,
+            env=_child_env(),
+            timeout=20,
+            check=False,
+        )
+        assert proc.returncode == 0
+        ansi, bar, active, text = report.read_text().strip().split("|")
+        assert (ansi, active, text) == ("True", "False", "False")
+        assert bar != "ProgressBox"
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_pty_open_screen_refuses_piped_stdout():
+    # stdin TTY + stdout pipe: initscr must never run, so the redirect stays
+    # clean (0 bytes), open_screen() returns None, and text_mode() agrees
+    # with what actually happened (#2/#3).
+    pytest.importorskip("pty")
+    master, slave = pty.openpty()
+    try:
+        code = (
+            "import sys, vir_tui\n"
+            "screen = vir_tui.open_screen()\n"
+            "sys.stderr.write('%s|%s|%s\\n' % (screen is None,"
+            " vir_tui.text_mode(), vir_tui.menu._USE_CURSES))\n"
+            "vir_tui.close_screen()\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            stdin=slave,
+            capture_output=True,
+            env=_child_env(),
+            timeout=20,
+            check=False,
+        )
+        assert proc.stdout == b""
+        none_flag, text, use = proc.stderr.decode().strip().split("|")
+        assert (none_flag, text, use) == ("True", "True", "False")
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_pty_pager_into_piped_stdout_is_plain_text():
+    # stdin TTY + stdout pipe: the pager takes the text path, so the pipe
+    # sees the report and zero escape bytes (#2).
+    pytest.importorskip("pty")
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import vir_tui; vir_tui.tui_page('Audit', 'Plain report')",
+            ],
+            stdin=slave,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_child_env(),
+        )
+        os.close(slave)
+        os.write(master, b"\n")  # the text path's acknowledgement pause
+        out, _ = proc.communicate(timeout=20)
+        assert proc.returncode == 0
+        assert b"Plain report" in out
+        assert b"\x1b" not in out
+    finally:
+        os.close(master)
+
+
+def test_pty_pager_still_renders_curses_on_a_real_terminal():
+    # Both descriptors TTY: the one-shot curses path must keep working on a
+    # genuine terminal (escape bytes reach the terminal) and exit clean on
+    # `q`. Guards the gating fix against killing the healthy path.
+    pytest.importorskip("pty")
+    if not menu.HAVE_CURSES:
+        pytest.skip("curses unavailable")
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import vir_tui; vir_tui.tui_page('T', 'line one\\nline two')",
+            ],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.DEVNULL,
+            env=_child_env(),
+        )
+        os.close(slave)
+        os.write(master, b"q\n")  # 'q' quits; the newline frees a degrade path
+        os.set_blocking(master, False)
+        chunks = []
+        deadline = time.time() + 20
+        while time.time() < deadline and proc.poll() is None:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+            pytest.fail("pager did not exit on q")
+        rc = proc.wait(timeout=10)
+        # Drain anything still buffered after exit.
+        while True:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if not ready:
+                break
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+        assert rc == 0
+        assert b"\x1b" in b"".join(chunks)
+    finally:
+        os.close(master)
+
+
+def test_pty_import_survives_closed_stdout_fd():
+    # `app 1>&-`: a closed stdout descriptor makes CPython set sys.stdout to
+    # None. The TTY gate reads the raw fd, so the import must degrade to
+    # text mode, not crash with an AttributeError (#2/#3, review finding).
+    pytest.importorskip("pty")
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, vir_tui; sys.stderr.write('ok %d\\n' % vir_tui.text_mode())",
+            ],
+            stdin=slave,
+            stderr=subprocess.PIPE,
+            env=_child_env(),
+            timeout=20,
+            check=False,
+            preexec_fn=lambda: os.close(1),  # child-only: close stdout fd
+        )
+        assert proc.returncode == 0
+        assert proc.stderr.decode().strip() == "ok 1"  # text_mode() is True
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_pty_open_screen_refuses_piped_stdin():
+    # stdin pipe + stdout TTY: the same refusal rule from the other side
+    # (#2 acceptance: curses never initializes with a piped stdin either).
+    pytest.importorskip("pty")
+    master, slave = pty.openpty()
+    try:
+        code = (
+            "import sys, vir_tui\n"
+            "screen = vir_tui.open_screen()\n"
+            "sys.stderr.write('%s|%s|%s\\n' % (screen is None,"
+            " vir_tui.text_mode(), vir_tui.menu._USE_CURSES))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            stdin=subprocess.DEVNULL,
+            stdout=slave,
+            stderr=subprocess.PIPE,
+            env=_child_env(),
+            timeout=20,
+            check=False,
+        )
+        none_flag, text, use = proc.stderr.decode().strip().split("|")
+        assert (none_flag, text, use) == ("True", "True", "False")
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_pty_open_screen_ignores_python_level_stdout_swap():
+    # A Python-level stdout swap (capture_output, redirect_stdout) leaves fd
+    # 1 a healthy terminal: the gate checks the descriptor, so a session
+    # still opens and nothing latches text mode for the rest of the process
+    # (review risk finding on the object-based isatty sketch).
+    pytest.importorskip("pty")
+    if not menu.HAVE_CURSES:
+        pytest.skip("curses unavailable")
+    master, slave = pty.openpty()
+    try:
+        code = (
+            "import io, sys, vir_tui\n"
+            "real = sys.stdout\n"
+            "sys.stdout = io.StringIO()\n"
+            "screen = vir_tui.open_screen()\n"
+            "use = vir_tui.menu._USE_CURSES\n"
+            "vir_tui.close_screen()\n"
+            "sys.stdout = real\n"
+            "sys.stderr.write('%s|%s\\n' % (screen is not None, use))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.PIPE,
+            env=_child_env(),
+            timeout=20,
+            check=False,
+        )
+        opened, use = proc.stderr.decode().strip().split("|")
+        assert (opened, use) == ("True", "True")
+    finally:
+        os.close(master)
+        os.close(slave)

@@ -72,7 +72,9 @@ RESET = "\033[0m"
 
 
 def _use_color() -> bool:
-    if "NO_COLOR" in os.environ or not sys.stdout.isatty():
+    # NO_COLOR per no-color.org: any non-empty value disables color, an
+    # empty NO_COLOR="" does not (#3).
+    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
         return False
     # A live curses session owns the terminal: raw ANSI into stdout would
     # garble the screen, so styling drops to plain text. The import is
