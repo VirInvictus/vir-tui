@@ -869,10 +869,10 @@ def test_pty_pager_still_renders_curses_on_a_real_terminal():
             env=_child_env(),
         )
         os.close(slave)
-        os.write(master, b"q\n")  # 'q' quits; the newline frees a degrade path
         os.set_blocking(master, False)
         chunks = []
-        deadline = time.time() + 20
+        sent = False
+        deadline = time.time() + 30
         while time.time() < deadline and proc.poll() is None:
             ready, _, _ = select.select([master], [], [], 0.2)
             if ready:
@@ -883,10 +883,18 @@ def test_pty_pager_still_renders_curses_on_a_real_terminal():
                 if not data:
                     break
                 chunks.append(data)
+                if not sent:
+                    # 'q' only after the pager has produced output: writing
+                    # against an un-booted curses once stranded the run on a
+                    # cold CI runner (the newline also frees a degrade path).
+                    os.write(master, b"q\n")
+                    sent = True
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=10)
-            pytest.fail("pager did not exit on q")
+            pytest.fail(
+                "pager did not exit on q; tail: {!r}".format(b"".join(chunks)[-400:])
+            )
         rc = proc.wait(timeout=10)
         # Drain anything still buffered after exit.
         while True:
