@@ -21,4 +21,4 @@
 4. **Guarantees**:
    - Must fail gracefully and degrade if `sys.stdout` is not a TTY: every widget has a plain-text fallback (menus become numbered typed lists, the pager prints, prompts read from stdin, `progress_box` stays silent when piped while `progress()` follows tqdm's stderr output in text mode).
    - Generic by contract: no host-domain menus or strings; hosts pass their own sections/aliases/letter keys to `tui_select`.
-   - Widths are measured in terminal display cells (East Asian wide characters take 2; nonspacing and enclosing marks and zero-width format characters take 0), so CJK labels pad, pan, and truncate to what the terminal actually shows.
+   - Widths are measured in terminal display cells (East Asian wide characters take 2; nonspacing and enclosing marks and zero-width format characters take 0), so CJK labels pad, pan, and truncate to what the terminal actually shows, and every curses box fits a terminal narrower than its fixed frame (the no-curses text fallback keeps its fixed width).

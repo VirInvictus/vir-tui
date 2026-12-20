@@ -19,7 +19,7 @@ import traceback
 import unicodedata
 from contextlib import contextmanager
 from itertools import chain
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 from collections.abc import Callable, Iterator
 
 try:
@@ -28,6 +28,15 @@ try:
     HAVE_CURSES = True
 except ImportError:
     HAVE_CURSES = False
+
+if TYPE_CHECKING:
+    from curses import window as _CursesWindow
+elif HAVE_CURSES:
+    # Runtime binding so introspection (inspect.signature,
+    # typing.get_type_hints) of the annotated names keeps working wherever
+    # curses exists (#32). Import-time safety on a curses-less interpreter
+    # comes from PEP 649 deferring annotation evaluation, not from quoting.
+    from curses import window as _CursesWindow
 
 from . import core
 from .core import tqdm
@@ -97,7 +106,7 @@ def _with_screen(fn):
     return curses.wrapper(_boot)
 
 
-def open_screen():
+def open_screen() -> _CursesWindow | None:
     """Start the session screen (initscr + the modes curses.wrapper would
     set). Returns the screen, or None when curses can't start on this
     terminal; the caller degrades the whole session to the text menu."""
@@ -166,7 +175,7 @@ def close_screen() -> None:
         pass
 
 
-def session_screen():
+def session_screen() -> _CursesWindow | None:
     """The persistent curses screen owned by an open interactive session, or
     None. Host apps publish it to their own widgets (progress boxes) so those
     render into the session's screen instead of starting one of their own."""
@@ -192,7 +201,7 @@ def tui_active() -> bool:
 
 
 @contextmanager
-def interactive_session():
+def interactive_session() -> Iterator[_CursesWindow | None]:
     """Own the persistent session screen for a host's interactive menu loop.
 
     Opens the curses session (yielding None when the terminal can't support
@@ -1028,9 +1037,13 @@ class ProgressBox:
     def _draw_curses(self, s) -> None:
         import curses
 
-        box_w = _TUI_BOX_W
+        _w = s.getmaxyx()[1]
+        # Same narrow-pane rule as the menu and prompt (#26); the bar
+        # keeps at least one cell even on an absurd width.
+        box_w = min(_TUI_BOX_W, _w)
         inner = box_w - 2
-        bx = max(0, (s.getmaxyx()[1] - box_w) // 2)
+        bar_len = max(1, inner - 10)
+        bx = max(0, (_w - box_w) // 2)
         y = max(0, (s.getmaxyx()[0] - 6) // 2)
         fa = curses.color_pair(_CP_FRAME)
 
@@ -1054,7 +1067,6 @@ class ProgressBox:
         percent = (
             min(1.0, max(0.0, self.current / self.total)) if self.total > 0 else 0.0
         )
-        bar_len = inner - 10
         filled = int(bar_len * percent)
         bar = _glyph("block") * filled + _glyph("block_light") * (bar_len - filled)
         pct_str = f"{int(percent * 100):3d}%"
@@ -1110,7 +1122,7 @@ def progress(total: int, desc: str = "") -> Any:
 # =====================================
 
 
-def _safe_addstr(stdscr, y: int, x: int, text: str, attr: int) -> None:
+def _safe_addstr(stdscr: _CursesWindow, y: int, x: int, text: str, attr: int) -> None:
     """Write to curses screen, silently ignoring out-of-bounds errors."""
     try:
         stdscr.addstr(y, x, text, attr)
@@ -1136,7 +1148,6 @@ def _tui_select(
     a click moves the selection, a double-click selects, and the wheel
     scrolls."""
     BOX_W = _TUI_BOX_W
-    INNER = _TUI_INNER
 
     flat: list[tuple[int, int, str]] = []
     for si, (_, items) in enumerate(sections):
@@ -1175,7 +1186,12 @@ def _tui_select(
         row_map: dict[int, int] = {}
         stdscr.erase()
         h, w = stdscr.getmaxyx()
-        bx = max(0, (w - BOX_W) // 2)
+        # Narrow panes: the frame fits the terminal instead of clipping
+        # (#26); a normal terminal keeps the fixed 46-column layout byte
+        # for byte.
+        box_w = min(BOX_W, w)
+        inner = box_w - 2
+        bx = max(0, (w - box_w) // 2)
         fa = curses.color_pair(_CP_FRAME)
 
         # Budget: borders (2), title (1), join (1), hints row + gap (2).
@@ -1198,7 +1214,7 @@ def _tui_select(
 
         y = max(0, (h - (3 + shown + 1) - 2) // 2)
 
-        _hborder(stdscr, y, bx, INNER, _glyph("tl"), _glyph("hline"), _glyph("tr"), fa)
+        _hborder(stdscr, y, bx, inner, _glyph("tl"), _glyph("hline"), _glyph("tr"), fa)
         y += 1
 
         _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
@@ -1206,17 +1222,17 @@ def _tui_select(
             stdscr,
             y,
             bx + 1,
-            _center_cells(f" {title} ", INNER),
+            _center_cells(f" {title} ", inner),
             curses.color_pair(_CP_TITLE) | curses.A_BOLD,
         )
-        _safe_addstr(stdscr, y, bx + BOX_W - 1, _glyph("vline"), fa)
+        _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
         y += 1
 
         _hborder(
             stdscr,
             y,
             bx,
-            INNER,
+            inner,
             _glyph("join_l"),
             _glyph("hline"),
             _glyph("join_r"),
@@ -1230,14 +1246,14 @@ def _tui_select(
                     stdscr,
                     y,
                     bx,
-                    INNER,
+                    inner,
                     _glyph("soft_l"),
                     _glyph("hline_light"),
                     _glyph("soft_r"),
                     fa,
                 )
             elif kind == "header":
-                content = _pad_cells(f"  {payload}", INNER)
+                content = _pad_cells(f"  {payload}", inner)
                 _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
                 _safe_addstr(
                     stdscr,
@@ -1246,7 +1262,7 @@ def _tui_select(
                     content,
                     curses.color_pair(_CP_HEADER) | curses.A_BOLD,
                 )
-                _safe_addstr(stdscr, y, bx + BOX_W - 1, _glyph("vline"), fa)
+                _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
             else:
                 vi = payload
                 _si, _ii, label = visible[vi]
@@ -1257,14 +1273,14 @@ def _tui_select(
                 else:
                     text = f"   {label}"
                     attr = curses.color_pair(_CP_ITEM)
-                padded = _pad_cells(text, INNER)
+                padded = _pad_cells(text, inner)
                 _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
                 _safe_addstr(stdscr, y, bx + 1, padded, attr)
-                _safe_addstr(stdscr, y, bx + BOX_W - 1, _glyph("vline"), fa)
+                _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
                 row_map[y] = vi
             y += 1
 
-        _hborder(stdscr, y, bx, INNER, _glyph("bl"), _glyph("hline"), _glyph("br"), fa)
+        _hborder(stdscr, y, bx, inner, _glyph("bl"), _glyph("hline"), _glyph("br"), fa)
         y += 2
 
         if filter_on and query:
@@ -1279,9 +1295,18 @@ def _tui_select(
             # The viewport counter: a tall menu is a window, so say where
             # the selection sits in the full list.
             hints_line += f"  item {cur + 1}/{len(visible)}"
-        hx = max(0, (w - _cell_width(hints_line)) // 2)
+        # Narrow panes: the hints truncate to exactly one row's worth, so
+        # the line cannot wrap onto the content or die on a last-row
+        # overflow error instead of drawing (#26). Right-truncation drops
+        # the tail keys; that beats an unreadable screen.
+        hints_w = min(_cell_width(hints_line), w)
+        hx = max(0, (w - hints_w) // 2)
         _safe_addstr(
-            stdscr, y, hx, hints_line, curses.color_pair(_CP_HINT) | curses.A_DIM
+            stdscr,
+            y,
+            hx,
+            _fit_cells(hints_line, hints_w),
+            curses.color_pair(_CP_HINT) | curses.A_DIM,
         )
 
         stdscr.refresh()
@@ -1307,9 +1332,12 @@ def _tui_select(
                 # only clicks need to land on an item row (#8), and inside
                 # the box — row_map is keyed by row alone, so a same-row
                 # click beside the centered box used to select or move the
-                # selection (#24).
-                _bx = max(0, (stdscr.getmaxyx()[1] - BOX_W) // 2)
-                in_box = _bx <= mx < _bx + BOX_W
+                # selection (#24). Same width rule as the draw: on a narrow
+                # pane the frame fits the terminal (#26).
+                _w_now = stdscr.getmaxyx()[1]
+                _box_w = min(BOX_W, _w_now)
+                _bx = max(0, (_w_now - _box_w) // 2)
+                in_box = _bx <= mx < _bx + _box_w
                 if bstate & curses.BUTTON4_PRESSED:
                     if visible:
                         cur = (cur - 1) % len(visible)
@@ -1387,7 +1415,6 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
     """Boxed single-line prompt. Enter accepts (bare Enter = the default);
     Esc cancels and returns None; Ctrl-U clears the field."""
     BOX_W = _TUI_BOX_W
-    INNER = _TUI_INNER
 
     def _run(stdscr) -> str | None:
         _curs_set(1)
@@ -1396,17 +1423,23 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
         while True:
             stdscr.erase()
             h, w = stdscr.getmaxyx()
-            bx = max(0, (w - BOX_W) // 2)
+            # Narrow panes: the frame fits the terminal, so the visible
+            # tail (and with it the filename being edited) survives
+            # instead of clipping at the screen edge (#26). A normal
+            # terminal keeps the fixed 46-column layout.
+            box_w = min(BOX_W, w)
+            inner = box_w - 2
+            bx = max(0, (w - box_w) // 2)
             fa = curses.color_pair(_CP_FRAME)
 
             y = max(0, (h - 8) // 2)
 
             _hborder(
-                stdscr, y, bx, INNER, _glyph("tl"), _glyph("hline"), _glyph("tr"), fa
+                stdscr, y, bx, inner, _glyph("tl"), _glyph("hline"), _glyph("tr"), fa
             )
             y += 1
 
-            padded_lbl = _pad_cells(f"  {label}", INNER)
+            padded_lbl = _pad_cells(f"  {label}", inner)
             _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
             _safe_addstr(
                 stdscr,
@@ -1415,14 +1448,14 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
                 padded_lbl,
                 curses.color_pair(_CP_HEADER) | curses.A_BOLD,
             )
-            _safe_addstr(stdscr, y, bx + BOX_W - 1, _glyph("vline"), fa)
+            _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
             y += 1
 
             _hborder(
                 stdscr,
                 y,
                 bx,
-                INNER,
+                inner,
                 _glyph("soft_l"),
                 _glyph("hline_light"),
                 _glyph("soft_r"),
@@ -1431,27 +1464,34 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
             y += 1
 
             display = "".join(buf)
-            max_input = INNER - 4
+            max_input = inner - 4
             if _cell_width(display) > max_input:
                 visible = "\u2026" + _tail_cells(display, max_input - 1)
             else:
                 visible = display
-            input_text = _pad_cells(f" > {visible}", INNER)
+            input_text = _pad_cells(f" > {visible}", inner)
             _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
             _safe_addstr(stdscr, y, bx + 1, input_text, curses.color_pair(_CP_ITEM))
-            _safe_addstr(stdscr, y, bx + BOX_W - 1, _glyph("vline"), fa)
+            _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
             input_y = y
             y += 1
 
             _hborder(
-                stdscr, y, bx, INNER, _glyph("bl"), _glyph("hline"), _glyph("br"), fa
+                stdscr, y, bx, inner, _glyph("bl"), _glyph("hline"), _glyph("br"), fa
             )
             y += 2
 
             hints = "\u23ce Accept  Esc Cancel  Ctrl-U Clear"
-            hx = max(0, (w - _cell_width(hints)) // 2)
+            # Narrow panes: truncate to the terminal, same rule as the
+            # menu's hints (#26).
+            hints_w = min(_cell_width(hints), w)
+            hx = max(0, (w - hints_w) // 2)
             _safe_addstr(
-                stdscr, y, hx, hints, curses.color_pair(_CP_HINT) | curses.A_DIM
+                stdscr,
+                y,
+                hx,
+                _fit_cells(hints, hints_w),
+                curses.color_pair(_CP_HINT) | curses.A_DIM,
             )
 
             # The cursor tracks the visible tail (which carries an ellipsis
@@ -1460,7 +1500,7 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
             # tail drops a wide character (#6).
             cursor_x = bx + 4 + _cell_width(visible)
             try:
-                stdscr.move(input_y, min(cursor_x, bx + BOX_W - 2))
+                stdscr.move(input_y, min(cursor_x, bx + box_w - 2))
             except curses.error:
                 pass
             stdscr.refresh()
@@ -1495,23 +1535,25 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
 
 def _tui_pause() -> None:
     BOX_W = _TUI_BOX_W
-    INNER = _TUI_INNER
 
     def _run(stdscr) -> None:
         _curs_set(0)
 
         stdscr.erase()
         h, w = stdscr.getmaxyx()
-        bx = max(0, (w - BOX_W) // 2)
+        # Same narrow-pane rule as the menu and prompt (#26).
+        box_w = min(BOX_W, w)
+        inner = box_w - 2
+        bx = max(0, (w - box_w) // 2)
         fa = curses.color_pair(_CP_FRAME)
 
         y = max(0, (h - 5) // 2)
 
-        _hborder(stdscr, y, bx, INNER, _glyph("tl"), _glyph("hline"), _glyph("tr"), fa)
+        _hborder(stdscr, y, bx, inner, _glyph("tl"), _glyph("hline"), _glyph("tr"), fa)
         y += 1
 
         msg = "Press Enter to continue\u2026"
-        padded = _center_cells(f" {msg} ", INNER)
+        padded = _center_cells(f" {msg} ", inner)
         _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
         _safe_addstr(
             stdscr,
@@ -1520,10 +1562,10 @@ def _tui_pause() -> None:
             padded,
             curses.color_pair(_CP_TITLE) | curses.A_BOLD,
         )
-        _safe_addstr(stdscr, y, bx + BOX_W - 1, _glyph("vline"), fa)
+        _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
         y += 1
 
-        _hborder(stdscr, y, bx, INNER, _glyph("bl"), _glyph("hline"), _glyph("br"), fa)
+        _hborder(stdscr, y, bx, inner, _glyph("bl"), _glyph("hline"), _glyph("br"), fa)
         stdscr.refresh()
 
         while True:
@@ -1999,8 +2041,8 @@ def capture_output() -> Iterator[tuple[io.StringIO, io.StringIO]]:
 
 
 def run_with_capture(
-    title: str, func: Callable[..., Any], *args, footer: str = "", **kwargs
-) -> Any:
+    title: str, func: Callable[..., Any], *args: Any, footer: str = "", **kwargs: Any
+) -> None:
     result = None
     note = ""
     with capture_output() as (out, err):
@@ -2015,16 +2057,18 @@ def run_with_capture(
     # Teardown is defensive: the mode ran under capture, so a live session
     # screen is the session's business and needs nothing here. If a one-shot
     # wrapper session ran (no persistent session), endwin it before paging,
-    # even (especially) when the mode died mid-run; on a terminal curses
-    # never touched, reset_terminal does nothing at all.
-    if _SCREEN is None and _CURSES_TOUCHED:
-        if _USE_CURSES:
-            try:
-                if not curses.isendwin():
-                    curses.endwin()
-            except curses.error:
-                pass
-        reset_terminal()
+    # even (especially) when the mode died mid-run. The implicit `stty sane`
+    # is gone (#33, the approved cut): a cleanly closed session already
+    # leaves a healthy terminal, and resetting it anyway clobbered PTY
+    # settings (a custom VERASE) whenever curses had ever engaged this
+    # process. The public reset_terminal() stays as the host recovery
+    # escape hatch.
+    if _SCREEN is None and _USE_CURSES:
+        try:
+            if not curses.isendwin():
+                curses.endwin()
+        except curses.error:
+            pass
 
     text = ""
     if note:

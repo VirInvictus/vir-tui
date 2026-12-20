@@ -303,6 +303,7 @@ class _FakeScr:
         self.keys = iter(keys)
         self.h, self.w = h, w
         self.drawn = []
+        self.moves = []
 
     def getmaxyx(self):
         return (self.h, self.w)
@@ -317,7 +318,7 @@ class _FakeScr:
         self.drawn.append((y, x, text))
 
     def move(self, y, x):
-        pass
+        self.moves.append((y, x))
 
     def get_wch(self):
         return next(self.keys)
@@ -1926,3 +1927,246 @@ def test_pty_nested_session_inner_exit_keeps_the_terminal_alive():
     finally:
         os.close(master)
         os.close(slave)
+
+
+# --- Capture policy and coverage (2.7.0: #33, #35) ----------------------------
+
+
+def test_run_with_capture_success_pages_result_footer_and_streams(monkeypatch):
+    # Direct public-API coverage of the capture wrapper (#35): a successful
+    # callback pages its string result plus the footer, captured stdout
+    # groups in, captured stderr under [Errors/Warnings], and both streams
+    # come back as the original objects.
+    paged = []
+    monkeypatch.setattr(
+        menu, "tui_page", lambda title, text: paged.append((title, text))
+    )
+    monkeypatch.setattr(menu, "_pause", lambda: paged.append(("pause", "")))
+
+    def mode():
+        print("stdout line")
+        sys.stderr.write("warn line\n")
+        return "the result"
+
+    before = (sys.stdout, sys.stderr)
+    menu.run_with_capture("Report", mode, footer="Report written to /tmp/x")
+    assert (sys.stdout, sys.stderr) == before  # streams restored
+    assert paged and paged[0][0] == "Report"
+    text = paged[0][1]
+    assert "the result" in text
+    assert "Report written to /tmp/x" in text  # footer rides success
+    assert "stdout line" in text
+    assert "[Errors/Warnings]" in text and "warn line" in text
+
+
+def test_run_with_capture_cancel_pages_cancelled_without_footer(monkeypatch):
+    # KeyboardInterrupt becomes [Cancelled]; the footer must not assert a
+    # file was written when the mode died (#35).
+    paged = []
+    monkeypatch.setattr(
+        menu, "tui_page", lambda title, text: paged.append((title, text))
+    )
+    before = (sys.stdout, sys.stderr)
+
+    def cancelled():
+        print("partial output")
+        raise KeyboardInterrupt
+
+    menu.run_with_capture("Report", cancelled, footer="Report written to /tmp/x")
+    assert (sys.stdout, sys.stderr) == before
+    text = paged[0][1]
+    assert "[Cancelled]" in text
+    assert "partial output" in text
+    assert "Report written" not in text  # footer suppressed
+
+
+def test_run_with_capture_failure_pages_traceback_without_footer(monkeypatch):
+    # A mode error pages the [Error] traceback (never a raw crash) and
+    # suppresses the footer (#35).
+    paged = []
+    monkeypatch.setattr(
+        menu, "tui_page", lambda title, text: paged.append((title, text))
+    )
+    before = (sys.stdout, sys.stderr)
+
+    def failing():
+        raise ValueError("boom")
+
+    menu.run_with_capture("Report", failing, footer="Report written to /tmp/x")
+    assert (sys.stdout, sys.stderr) == before
+    text = paged[0][1]
+    assert "[Error]" in text and "ValueError: boom" in text
+    assert "Report written" not in text
+
+
+def test_capture_output_restores_streams_through_nesting_and_errors():
+    # Nested capture keeps the buffers separate, and a raise unwinding
+    # through both layers restores the original objects (#35).
+    out0, err0 = sys.stdout, sys.stderr
+    with (
+        pytest.raises(ValueError),
+        menu.capture_output() as (outer_out, _outer_err),
+    ):
+        print("outer")
+        with menu.capture_output() as (inner_out, _inner_err):
+            print("inner")
+            raise ValueError("boom")
+    assert (sys.stdout, sys.stderr) == (out0, err0)
+    assert outer_out.getvalue().strip() == "outer"
+    assert inner_out.getvalue().strip() == "inner"
+
+
+def test_capture_no_longer_resets_a_healthy_terminal(monkeypatch):
+    # The approved feature cut (#33): a capture after any past curses
+    # engagement ran `stty sane` unconditionally and clobbered PTY
+    # settings. The implicit reset is gone; only the defensive endwin for
+    # a screen stranded mid-run remains.
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    monkeypatch.setattr(menu, "_USE_CURSES", False)
+    monkeypatch.setattr(menu, "_CURSES_TOUCHED", True)
+    # Patch the recovery call itself, not subprocess.run: reset_terminal's
+    # own stdin gate short-circuits under captured pytest, so a subprocess
+    # recorder cannot fail on pre-#33 code in CI.
+    resets = []
+    monkeypatch.setattr(menu, "reset_terminal", lambda: resets.append(True))
+    monkeypatch.setattr(menu, "tui_page", lambda title, text: None)
+    menu.run_with_capture("Report", lambda: "data")
+    assert resets == []  # no implicit recovery, even with a curses-touched past
+
+
+def test_capture_endwins_a_screen_stranded_mid_run(monkeypatch):
+    # The exceptional-cleanup half of #33: if the captured mode died with
+    # curses still engaged (no session owns it), the capture endwins it
+    # before paging so the terminal leaves curses mode.
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    ended = []
+    monkeypatch.setattr(
+        menu.curses, "isendwin", lambda: bool(ended)
+    )  # False = stranded until endwin runs
+    monkeypatch.setattr(menu.curses, "endwin", lambda: ended.append(True))
+    monkeypatch.setattr(menu, "tui_page", lambda title, text: None)
+    menu.run_with_capture("Report", lambda: "data")
+    assert ended == [True]
+
+
+def test_pty_verase_survives_session_and_capture():
+    # The PTY regression for #33: a custom erase key survives a normal
+    # session followed by a capture, and a capture whose callback fails
+    # leaves no active TUI. The old implicit `stty sane` reset VERASE to
+    # DEL right here.
+    pytest.importorskip("pty")
+    if not menu.HAVE_CURSES:
+        pytest.skip("curses unavailable")
+    master, slave = pty.openpty()
+    try:
+        code = (
+            "import subprocess, sys, vir_tui\n"
+            "subprocess.run(['stty', 'erase', chr(8)], stdin=sys.stdin, check=True)\n"
+            "with vir_tui.interactive_session():\n"
+            "    pass\n"
+            "vir_tui.menu.tui_page = lambda title, text: None\n"
+            "vir_tui.run_with_capture('Report', lambda: 'data')\n"
+            "stty_a = subprocess.run(['stty', '-a'], stdin=sys.stdin,"
+            " capture_output=True, text=True).stdout\n"
+            "parts = stty_a.split()\n"
+            "erase = parts[parts.index('erase') + 2]\n"
+            "def failing():\n"
+            "    raise ValueError('boom')\n"
+            "vir_tui.run_with_capture('Broken', failing)\n"
+            "active = vir_tui.tui_active()\n"
+            "sys.stderr.write('%s|%d\\n' % (erase, active))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.PIPE,
+            env=_child_env(),
+            timeout=20,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr.decode()
+        erase, active = proc.stderr.decode().strip().split("|")
+        # `stty -a` renders VERASE as `erase = ^H;` (DEL would be ^?).
+        assert erase.startswith("^H")  # ^H preserved
+        assert "^?" not in erase  # the old implicit reset landed here
+        assert active == "0"  # a failed capture leaves no live TUI
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+# --- Narrow-pane geometry (2.7.0: #26) ------------------------------------------
+
+
+def test_narrow_prompt_shows_the_tail_and_keeps_the_cursor_in_bounds(
+    monkeypatch, one_shot_screen
+):
+    # An 18-column pane used to clip the fixed 46-column prompt from the
+    # right, hiding the filename being edited (#26). The frame now fits,
+    # the visible tail carries the suffix, and the cursor stays inside.
+    one_shot_screen.w = 18
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    one_shot_screen.keys = iter(["\r"])
+    long_path = "/this/ordinary/example/is/long/file.epub"
+    got = menu._tui_prompt_str("Path", long_path)
+    assert got == long_path  # the value round-trips whole
+    input_row = [t for _y, _x, t in one_shot_screen.drawn if "file.epub" in t]
+    assert input_row  # the tail is what's on screen
+    for _y, x, t in one_shot_screen.drawn:
+        assert x + menu._cell_width(t) <= 18  # nothing clips the pane
+    for _y, x in one_shot_screen.moves:
+        assert x < 18  # cursor within bounds
+
+
+def test_narrow_prompt_cjk_tail_and_cursor(monkeypatch, one_shot_screen):
+    # CJK input on a narrow pane: the tail drops straddling wide characters
+    # and the cursor still lands inside the frame (#26).
+    one_shot_screen.w = 18
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    cjk = "資料フォルダ/とても長いパス/ファイル名.txt"
+    one_shot_screen.keys = iter(["\r"])
+    got = menu._tui_prompt_str("Path", cjk)
+    assert got == cjk
+    assert one_shot_screen.moves and one_shot_screen.moves[-1][1] < 18
+
+
+def test_narrow_menu_fits_and_mouse_respects_the_real_frame(
+    monkeypatch, one_shot_screen
+):
+    # An 18-column pane: the menu box fits the terminal, rows stay inside,
+    # and the click hit-test uses the effective frame, not the fixed 46
+    # columns (#26, coordinated with #24).
+    one_shot_screen.w = 18
+    mouse = menu.curses.KEY_MOUSE
+    inside = (0, 17, 11, 0, menu.curses.BUTTON1_DOUBLE_CLICKED)
+    replies = iter([inside])
+    monkeypatch.setattr(menu.curses, "getmouse", lambda: next(replies))
+    one_shot_screen.keys = iter([mouse])
+    got = menu._tui_select("Library", [("Sec", ["Alpha", "Beta"])])
+    assert got == (0, 0)  # x=17 is inside the 18-column frame
+    for _y, x, t in one_shot_screen.drawn:
+        assert x + menu._cell_width(t) <= 18
+
+    outside = (0, 79, 12, 0, menu.curses.BUTTON1_DOUBLE_CLICKED)
+    replies = iter([outside])
+    monkeypatch.setattr(menu.curses, "getmouse", lambda: next(replies))
+    one_shot_screen.keys = iter([mouse, "q"])
+    got = menu._tui_select("Library", [("Sec", ["Alpha", "Beta"])])
+    assert got is None  # far outside the real frame: no selection
+
+
+def test_normal_width_keeps_the_fixed_layout(monkeypatch, one_shot_screen):
+    # The stability half of #26: a typical terminal still draws the
+    # 46-column box, byte for byte.
+    one_shot_screen.w = 80
+    one_shot_screen.keys = iter(["\r"])
+    got = menu._tui_select("Library", [("Sec", ["Alpha", "Beta"])])
+    assert got == (0, 0)
+    borders = [
+        t
+        for _y, _x, t in one_shot_screen.drawn
+        if t.startswith(menu._glyph("tl")) and t.endswith(menu._glyph("tr"))
+    ]
+    assert borders and menu._cell_width(borders[0]) == menu._TUI_BOX_W

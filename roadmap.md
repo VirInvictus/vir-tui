@@ -29,14 +29,13 @@ parked below.
   borrow, Unicode pager-search spans, box-constrained clicks, notice Ctrl-C,
   and the out-of-palette theme abort; AGENTS.md floors refreshed and this
   roadmap collapsed (#27-#30).
+- **2.7.0 (2026-12-20 issue sweep, batch 2)**: #26 narrow-pane geometry
+  (every box fits the terminal), #32 public session/capture typing matching
+  the runtime contracts, #33 the capture implicit-reset cut, and #35 direct
+  capture test coverage.
 
 ## Open / parked
 
-- [ ] **v2.7.0 candidate (2026-12-20 issue sweep, batch 2):** #26
-      narrow-pane geometry (menu and prompt widths follow the terminal),
-      #32 public session/capture typing matching the runtime contracts,
-      #33 stop the implicit `stty sane` during capture (approved feature
-      cut), #35 capture stream-restoration and report-footer tests.
 - [ ] **Parked: #31** boxed-prompt cursor editing (Left/Right/Home/End/
       Delete/insert). Feature development stays closed; revisit only by
       explicit reopening, like the hacker theme was.

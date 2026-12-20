@@ -10,7 +10,7 @@ The full exported surface of `vir_tui`, with the contract each name carries. Eve
 - **`close_screen()`** — end the session screen. Idempotent and safe after a mid-session degrade; a real session ending also flips `text_mode()` back to `True`.
 - **`session_screen()`** — the persistent curses screen an open session owns, else `None`. Publish it to host-drawn widgets.
 - **`text_mode()`** — `True` when the session runs without curses (no TTY, no curses module, or a mid-session degrade). Pick text-only affordances with it.
-- **`reset_terminal()`** — best-effort `stty sane` for a terminal curses engaged. A terminal curses never touched is left alone.
+- **`reset_terminal()`** — best-effort `stty sane` for a terminal curses engaged; the host's explicit recovery call (capture no longer resets implicitly, #33). A terminal curses never touched is left alone.
 
 ## Menu
 
@@ -47,7 +47,7 @@ All raise **`CancelledError`** when the user cancels (Esc in the TUI, Ctrl-C/EOF
 
 ## Capture
 
-- **`run_with_capture(title, func, *args, footer="", **kwargs)`** — run `func` with stdout/stderr captured, then page the result. Exceptions become a paged `[Error]` traceback (never a raw crash with the screen stuck); `KeyboardInterrupt` becomes `[Cancelled]`; the footer is suppressed when the run died. Terminal teardown is gated on curses having engaged.
+- **`run_with_capture(title, func, *args, footer="", **kwargs) -> None`** — run `func` with stdout/stderr captured, then page the result (the wrapper itself returns nothing). Exceptions become a paged `[Error]` traceback (never a raw crash with the screen stuck); `KeyboardInterrupt` becomes `[Cancelled]`; the footer is suppressed when the run died. Teardown endwins a screen stranded mid-run and does nothing else to the terminal: the implicit `stty sane` is gone (#33), and `reset_terminal()` stays the host recovery call.
 - **`capture_output()`** — the raw stdout/stderr redirect context manager yielding `(out, err)` string buffers.
 
 ## Theming and host-drawn widgets
