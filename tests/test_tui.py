@@ -1638,3 +1638,291 @@ def test_hacker_header_and_summary_shapes(monkeypatch):
     finally:
         core._set_cli_theme(None)
         menu._EXPLICIT_PRESET = None
+
+
+# --- Correctness sweep (2.6.1: #19-#25, #34) ---------------------------------
+
+
+def test_fallback_q_quits_when_unclaimed(monkeypatch):
+    # The menu prints Select [1-N/q] but never registered q, so piped q
+    # returned INVALID while the README advertises q as Quit (#19). An
+    # unclaimed q now defaults to Quit, matching the curses menu.
+    monkeypatch.setattr("builtins.input", lambda prompt: "q")
+    assert menu.tui_select("Tools", [("Tasks", ["Scan", "Quit"])]) is None
+    monkeypatch.setattr("builtins.input", lambda prompt: "Q")
+    assert menu.tui_select("Tools", [("Tasks", ["Scan", "Quit"])]) is None
+
+
+def test_fallback_explicit_q_assignment_wins(monkeypatch):
+    # Only an unclaimed q defaults to Quit: a host that mapped q keeps its
+    # mapping, whatever it points at (#19).
+    monkeypatch.setattr("builtins.input", lambda prompt: "q")
+    got = menu.tui_select("Tools", [("Tasks", ["Scan"])], aliases={"q": (0, 0)})
+    assert got == (0, 0)
+    got = menu.tui_select("Tools", [("Tasks", ["Scan"])], aliases={"q": None})
+    assert got is None
+    # An unknown key still reads as INVALID so the menu re-asks.
+    monkeypatch.setattr("builtins.input", lambda prompt: "zzz")
+    got = menu.tui_select("Tools", [("Tasks", ["Scan"])])
+    assert got == menu.INVALID
+
+
+def test_formatters_survive_a_closed_stdout(monkeypatch):
+    # A closed fd 1 makes CPython set sys.stdout to None, and the TTY gate
+    # called isatty() straight on it: every formatter raised AttributeError
+    # instead of degrading (#20).
+    monkeypatch.setattr(core.sys, "stdout", None)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    assert core.color("x", core.RED) == "x"
+    assert isinstance(core.info("m"), str)
+    assert isinstance(core.error("m"), str)
+
+
+def test_reset_terminal_ignores_a_closed_stdin(monkeypatch):
+    # The same closed-fd class as #20 on the other side: a None stdin has
+    # no isatty, and the recovery call must degrade, not crash.
+    monkeypatch.setattr(menu, "_CURSES_TOUCHED", True)
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    monkeypatch.setattr(menu.sys, "stdin", None)
+    ran = []
+    monkeypatch.setattr(menu.subprocess, "run", lambda *a, **k: ran.append(a))
+    menu.reset_terminal()
+    assert ran == []
+
+
+def test_open_screen_failure_clears_the_curses_flag(monkeypatch):
+    # A failed boot returned None but left _USE_CURSES True, so manual
+    # open_screen callers saw text_mode() keep reporting curses mode after
+    # the failure (#21 — interactive_session compensated, its callers had
+    # no way to).
+    monkeypatch.setattr(menu, "_fd_is_tty", lambda fd: True)
+    # Seed the True precondition: captured pytest starts with the flag
+    # False, and only a True-before boot proves the failure path flips it.
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+
+    def dead_initscr():
+        raise menu.curses.error("boot failed")
+
+    monkeypatch.setattr(menu.curses, "initscr", dead_initscr)
+    assert menu.open_screen() is None
+    assert menu._USE_CURSES is False
+    assert menu.text_mode() is True
+    assert menu._SCREEN is None
+
+
+def test_nested_session_inner_exit_keeps_the_outer_alive(monkeypatch):
+    # An inner interactive_session used to open and close its own screen,
+    # so the inner finally cleared the shared state and the outer session
+    # dropped to text mode mid-run (#22). Borrowing: only the owning
+    # context opens and closes.
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    fake = object()
+
+    def fake_open():
+        # Publish the screen exactly like the real open_screen does: the
+        # owner path under test is the session state, not curses itself.
+        menu._SCREEN = fake
+        return fake
+
+    monkeypatch.setattr(menu, "open_screen", fake_open)
+    with menu.interactive_session() as outer:
+        assert outer is fake
+        with menu.interactive_session() as inner:
+            assert inner is fake
+            assert menu.tui_active() is True
+            assert menu.text_mode() is False
+        # The inner exit changed nothing: the screen is still up.
+        assert menu.tui_active() is True
+        assert menu.text_mode() is False
+        # A nested exception the caller handles also leaves the outer
+        # session alive (the census acceptance case).
+        try:
+            with menu.interactive_session():
+                raise RuntimeError("inner died")
+        except RuntimeError:
+            pass
+        assert menu.tui_active() is True
+    # The owner's exit still tears down and restores text mode.
+    assert menu._SCREEN is None
+    assert menu.text_mode() is True
+
+
+def test_match_span_survives_length_changing_casefold():
+    # ß casefolds to "ss" (6 -> 7 code points): the old length guard bailed
+    # with None, and the swapped direction passed the guard yet highlighted
+    # one character short (#23).
+    assert menu._match_span("die straße", "strasse") == (4, 10)
+    assert menu._match_span("die STRASSE", "straße") == (4, 11)
+    # A query spanning one character's multi-character fold highlights the
+    # character whole.
+    assert menu._match_span("reißwolf", "ss") == (3, 4)
+
+
+def test_pager_highlights_a_length_changing_casefold_match(
+    monkeypatch, one_shot_screen
+):
+    # The jump lands on the ß line (folded matching) and the highlight must
+    # cover the whole "straße" as its own run (#23).
+    one_shot_screen.keys = iter(["/", "q"])
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: "STRASSE")
+    menu.tui_page("T", "die straße\nplain line")
+    texts = [t for _y, _x, t in one_shot_screen.drawn]
+    assert "die " in texts  # plain run before the match
+    assert "straße" in texts  # the matched run carries the fold-mapped span
+
+
+def test_menu_click_outside_the_box_does_not_select(monkeypatch, one_shot_screen):
+    # row_map is keyed by row alone, so a same-row click beside the centered
+    # box selected or moved the selection (#24). Double-click and click must
+    # land inside the frame; the wheel still works anywhere (#8).
+    mouse = menu.curses.KEY_MOUSE
+    # 80 columns, a 46-column box: bx is 17, so x=79 is outside the frame
+    # and x=20 is inside. The fake screen's layout draws the header on row
+    # 10 and the items on rows 11/12/13, so item B lives on row 12.
+    outside_double = (0, 79, 12, 0, menu.curses.BUTTON1_DOUBLE_CLICKED)
+    replies = iter([outside_double])
+    monkeypatch.setattr(menu.curses, "getmouse", lambda: next(replies))
+    # Under the old code the outside double-click returned B immediately;
+    # now it does nothing and the Enter selects A.
+    one_shot_screen.keys = iter([mouse, "\r"])
+    got = menu._tui_select("Menu", [("Sec", ["A", "B", "C"])])
+    assert got == (0, 0)
+
+    click_outside = (0, 79, 12, 0, menu.curses.BUTTON1_CLICKED)
+    replies = iter([click_outside])
+    monkeypatch.setattr(menu.curses, "getmouse", lambda: next(replies))
+    one_shot_screen.keys = iter([mouse, "\r"])
+    got = menu._tui_select("Menu", [("Sec", ["A", "B", "C"])])
+    assert got == (0, 0)  # an outside click must not even move the selection
+
+    inside_double = (0, 20, 12, 0, menu.curses.BUTTON1_DOUBLE_CLICKED)
+    replies = iter([inside_double])
+    monkeypatch.setattr(menu.curses, "getmouse", lambda: next(replies))
+    one_shot_screen.keys = iter([mouse])
+    got = menu._tui_select("Menu", [("Sec", ["A", "B", "C"])])
+    assert got == (0, 1)  # inside the box, the click still selects
+
+
+def test_prompt_path_notice_ctrl_c_cancels(monkeypatch):
+    # flash used to swallow KeyboardInterrupt, so Ctrl-C during the "Not
+    # found" notice was consumed and the prompt re-asked (#25). The notice
+    # now translates it into the prompt's cancel contract.
+    monkeypatch.setattr(menu, "ask", lambda label, default: "/nope")
+
+    def interrupting_flash(msg):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(menu, "flash", interrupting_flash)
+    try:
+        menu.prompt_path("Path")
+    except menu.CancelledError:
+        pass
+    else:
+        raise AssertionError("Ctrl-C at the notice must cancel, not re-ask")
+
+
+def test_flash_lets_ctrl_c_through(monkeypatch, one_shot_screen):
+    # The swallow itself: Ctrl-C at a flash notice now propagates so callers
+    # can translate it (#25).
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+
+    def raising_get_wch():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(one_shot_screen, "get_wch", raising_get_wch)
+    try:
+        menu.flash("notice")
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("flash must not swallow KeyboardInterrupt")
+
+
+def test_init_tui_colors_survives_an_out_of_palette_pair(monkeypatch):
+    # init_pair raises ValueError (not curses.error) for a color id past the
+    # terminal palette; configure_theme cannot check the live palette at
+    # configure time because curses is not initialized yet, so the pair loop
+    # degrades that pair instead of aborting startup (#34).
+    attempted = []
+
+    def fake_init_pair(cp, fg, bg):
+        attempted.append(cp)
+        if cp == menu._CP_FRAME:
+            raise ValueError("color number is greater than COLORS-1 (255).")
+
+    monkeypatch.setattr(menu.curses, "start_color", lambda: None)
+    monkeypatch.setattr(menu.curses, "use_default_colors", lambda: None)
+    monkeypatch.setattr(menu.curses, "init_pair", fake_init_pair)
+    menu._init_tui_colors()
+    assert attempted == [
+        menu._CP_FRAME,
+        menu._CP_TITLE,
+        menu._CP_HEADER,
+        menu._CP_ITEM,
+        menu._CP_SELECTED,
+        menu._CP_HINT,
+    ]
+
+
+def test_open_screen_survives_a_theme_color_error(monkeypatch):
+    # Defense in depth under #34: a ValueError escaping the boot sequence
+    # (an out-of-palette pair at color init) must clean the terminal up and
+    # return None — escaping past interactive_session's try used to strand
+    # noecho/cbreak with no endwin (#34's echo-disabled half).
+    monkeypatch.setattr(menu, "_fd_is_tty", lambda fd: True)
+
+    class _Scr:
+        def keypad(self, on):
+            pass
+
+    monkeypatch.setattr(menu.curses, "initscr", lambda: _Scr())
+    monkeypatch.setattr(menu.curses, "noecho", lambda: None)
+    monkeypatch.setattr(menu.curses, "cbreak", lambda: None)
+
+    def out_of_palette():
+        raise ValueError("color number is greater than COLORS-1 (255).")
+
+    monkeypatch.setattr(menu, "_init_tui_colors", out_of_palette)
+    assert menu.open_screen() is None
+    assert menu._USE_CURSES is False
+    assert menu._SCREEN is None
+    assert menu.text_mode() is True
+
+
+def test_pty_nested_session_inner_exit_keeps_the_terminal_alive():
+    # Real-terminal half of #22: the inner session's exit must not endwin
+    # the outer session's live screen — an outer widget used to find the
+    # terminal in cooked mode with the session flag cleared.
+    pytest.importorskip("pty")
+    if not menu.HAVE_CURSES:
+        pytest.skip("curses unavailable")
+    master, slave = pty.openpty()
+    try:
+        code = (
+            "import sys, curses, vir_tui\n"
+            "with vir_tui.interactive_session():\n"
+            "    with vir_tui.interactive_session():\n"
+            "        pass\n"
+            # Checked while the outer session is still open: the inner exit
+            # must not have ended the screen. After the owner's own exit the
+            # terminal IS restored, which the last line pins.
+            "    alive = not curses.isendwin() and vir_tui.tui_active()\n"
+            "    sys.stderr.write('alive %d\\n' % alive)\n"
+            "sys.stderr.write('restored %d\\n' % curses.isendwin())\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.PIPE,
+            env=_child_env(),
+            timeout=20,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr.decode()
+        out = proc.stderr.decode().split()
+        assert out == ["alive", "1", "restored", "1"]
+    finally:
+        os.close(master)
+        os.close(slave)

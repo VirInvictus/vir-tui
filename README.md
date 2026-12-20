@@ -32,11 +32,11 @@ with vir_tui.interactive_session():  # owns the curses screen, or degrades to te
             with vir_tui.progress_box(100, "Scanning") as bar:
                 for _ in range(100):
                     bar.update()
-        elif choice is not None:
-            vir_tui.info(f"Picked {choice}")
+        elif choice != vir_tui.INVALID:  # a mistyped text choice just re-asks
+            print(vir_tui.info(f"Picked {choice}"))  # the formatters return strings
 ```
 
-Every widget degrades to plain text without curses or a TTY: menus become numbered typed lists, the pager prints, prompts read from stdin, and progress stays silent when piped.
+Every widget degrades to plain text without curses or a TTY: menus become numbered typed lists, the pager prints, prompts read from stdin, and `progress_box` stays silent when piped (`progress()` follows tqdm, which reports on stderr, in text mode).
 
 ## Features
 
@@ -44,7 +44,7 @@ Every widget degrades to plain text without curses or a TTY: menus become number
 - **Filtering**: on menus of 15+ entries, typing narrows the view incrementally (case-insensitive; backspace edits, Esc clears); small menus keep the classic single-key semantics.
 - **Mouse**: click moves the selection, double-click selects, and the wheel scrolls menus and pages; best-effort, degrading silently to keyboard-only.
 - **Theming**: `configure_theme(preset=..., color_pairs=..., glyphs=...)` lets a host pick a whole look (`available_themes()`: "default", "hacker"; the CLI formatters follow, as does `VIR_TUI_THEME` for hosts that never call it) or remap the six semantic color pairs and the box glyphs per app, instead of mirroring ids or forking widgets. Color pairs 1-6 are reserved: hosts drawing their own widgets use the public `CP_*` constants or ids 7+ (with the published `safe_addstr` for out-of-bounds-safe writes).
-- **Progress**: `progress(total, desc)` is session-aware (a curses progress box during a session, the tqdm re-export in text mode); `progress_box()` is the curses box by itself, with a tqdm-like API and a pipe-safe text fallback.
+- **Progress**: `progress(total, desc)` is session-aware (a curses progress box during a session, the tqdm re-export in text mode); `progress_box()` is the curses box by itself, with a tqdm-like API and a pipe-safe text fallback (silent whenever stdout is not a TTY).
 - **Sessions**: `interactive_session()` context manager owning the curses screen lifecycle (open, degrade, close, KeyboardInterrupt cleanup); `tui_active()` and `text_mode()` report the state, and the formatters drop ANSI while a session owns the terminal.
 - **Formatters**: consistent `success`, `info`, `warn`, `error` styling across apps.
 - **Prompts**: `ask`, `ask_yn`, `confirm`, `prompt_int`, `prompt_float`, `prompt_out`, `prompt_path`, plus `out_note` for "where did my report go" footers and `flash()` for one-line notices.

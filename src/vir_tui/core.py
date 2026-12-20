@@ -105,8 +105,10 @@ def _active_theme() -> str:
 
 def _use_color() -> bool:
     # NO_COLOR per no-color.org: any non-empty value disables color, an
-    # empty NO_COLOR="" does not (#3).
-    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+    # empty NO_COLOR="" does not (#3). A closed stdout (a closed fd 1 makes
+    # CPython set sys.stdout to None) has no isatty to ask: plain text,
+    # never an AttributeError (#20).
+    if os.environ.get("NO_COLOR") or sys.stdout is None or not sys.stdout.isatty():
         return False
     # A live curses session owns the terminal: raw ANSI into stdout would
     # garble the screen, so styling drops to plain text. The import is

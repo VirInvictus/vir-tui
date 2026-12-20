@@ -122,8 +122,16 @@ def open_screen():
         _SCREEN = stdscr
         _USE_CURSES = True
         return stdscr
-    except curses.error:
-        # initscr may have partially engaged the terminal; put it back.
+    except curses.error, ValueError:
+        # initscr may have partially engaged the terminal; put it back, and
+        # the mode flag flips: a None return means no curses session, and
+        # leaving _USE_CURSES True made text_mode() lie to manual open_screen
+        # callers after a failed boot (#21 — interactive_session used to
+        # compensate, its callers had no way to). ValueError covers the
+        # out-of-palette color id init_pair raises during color init (#34):
+        # any boot failure cleans up and degrades, never strands
+        # noecho/cbreak.
+        _USE_CURSES = False
         try:
             if not curses.isendwin():
                 curses.endwin()
@@ -189,14 +197,21 @@ def interactive_session():
 
     Opens the curses session (yielding None when the terminal can't support
     one, with the whole session degraded to the text fallback) and always
-    closes it on exit. KeyboardInterrupt is re-raised after cleanup so hosts
-    keep translating it into their own exit code (conventionally 130) without
-    the terminal staying broken. Replaces the open_screen/try/finally/
-    close_screen boilerplate CalibreQuarry and Lattice each carried.
+    closes it on exit. A nested interactive_session borrows the enclosing
+    session's screen instead of opening its own: only the owning context
+    closes the screen, so an inner exit can no longer clear the shared state
+    and strand the outer session in text mode (#22). KeyboardInterrupt is
+    re-raised after cleanup so hosts keep translating it into their own exit
+    code (conventionally 130) without the terminal staying broken. Replaces
+    the open_screen/try/finally/close_screen boilerplate CalibreQuarry and
+    Lattice each carried.
     """
+    if _SCREEN is not None:
+        # Borrow: the owner's finally does the teardown, so nothing here may
+        # endwin or clear the shared state mid-session.
+        yield _SCREEN
+        return
     stdscr = open_screen()
-    if _USE_CURSES and stdscr is None:
-        _degrade_to_text()
     try:
         try:
             yield stdscr
@@ -326,7 +341,18 @@ def prompt_float(
 def prompt_path(label: str, default: str = "", *, must_exist: bool = True) -> str:
     """Path prompt: expands `~` and returns an absolute path. With
     ``must_exist`` it re-asks (with a notice) until the path exists, so
-    hosts stop hand-rolling existence loops. Esc still cancels."""
+    hosts stop hand-rolling existence loops. Esc still cancels, and so does
+    Ctrl-C anywhere in the cycle, notices included (#25)."""
+
+    def _notice(msg: str) -> None:
+        # flash no longer swallows KeyboardInterrupt (#25), so the notice
+        # translates it into the prompt's own cancel contract (the same
+        # CancelledError editing and Esc produce) instead of re-asking.
+        try:
+            flash(msg)
+        except KeyboardInterrupt:
+            raise CancelledError from None
+
     prompt = label
     while True:
         raw = ask(prompt, default)
@@ -334,14 +360,14 @@ def prompt_path(label: str, default: str = "", *, must_exist: bool = True) -> st
             # abspath("") is os.getcwd(), which always exists, so a bare
             # Enter with no default used to silently return the working
             # directory (#6).
-            flash("Path cannot be empty")
+            _notice("Path cannot be empty")
             continue
         path = os.path.abspath(os.path.expanduser(raw))
         if not must_exist or os.path.exists(path):
             return path
         # A one-line flash, not notify()'s full-screen pager: a path typo
         # should not cost a second keypress beyond dismissing the notice.
-        flash(f"Not found: {path}")
+        _notice(f"Not found: {path}")
 
 
 def confirm(label: str, default: bool = False, *, danger: bool = False) -> bool:
@@ -392,10 +418,12 @@ def flash(msg: str) -> None:
         stdscr.get_wch()  # any key dismisses
 
     if _USE_CURSES:
+        # No KeyboardInterrupt handler: swallowing it made Ctrl-C during
+        # prompt_path's "Not found" notice vanish and the prompt re-ask
+        # (#25). The key propagates; callers translate it (the prompt chain
+        # cancels, top-level CLIs exit 130).
         try:
             _with_screen(_run)
-        except KeyboardInterrupt:
-            pass
         except curses.error:
             _degrade_to_text()
             print(f"  {msg}")
@@ -720,10 +748,13 @@ def _init_tui_colors() -> None:
             fg, bg = defaults[name]
             try:
                 curses.init_pair(cp, fg, bg)
-            except curses.error:
-                # One pair a terminal cannot render (an out-of-range color on
-                # a limited palette, say) must not abort the rest: the pairs
-                # that did apply stay applied and the rest stay default.
+            except curses.error, ValueError:
+                # curses.error: a pair the terminal cannot render. ValueError:
+                # an out-of-palette color id — init_pair validates against the
+                # live COLORS at runtime, which configure_theme cannot know
+                # before curses boots (#34). Either way one bad pair must not
+                # abort the rest: the pairs that did apply stay applied and
+                # the rest stay default.
                 pass
     except curses.error:
         pass
@@ -1268,22 +1299,30 @@ def _tui_select(
             key = stdscr.get_wch()
             if key == curses.KEY_MOUSE:
                 try:
-                    _mid, _mx, my, _z, bstate = curses.getmouse()
+                    _mid, mx, my, _z, bstate = curses.getmouse()
                 except curses.error:
                     continue
                 hit = row_map.get(my)
                 # The wheel works anywhere on screen (the pager's does):
-                # only clicks need to land on an item row, so the wheel
-                # branches must run before the hit check (#8).
+                # only clicks need to land on an item row (#8), and inside
+                # the box — row_map is keyed by row alone, so a same-row
+                # click beside the centered box used to select or move the
+                # selection (#24).
+                _bx = max(0, (stdscr.getmaxyx()[1] - BOX_W) // 2)
+                in_box = _bx <= mx < _bx + BOX_W
                 if bstate & curses.BUTTON4_PRESSED:
                     if visible:
                         cur = (cur - 1) % len(visible)
                 elif bstate & curses.BUTTON5_PRESSED:
                     if visible:
                         cur = (cur + 1) % len(visible)
-                elif bstate & curses.BUTTON1_DOUBLE_CLICKED and hit is not None:
+                elif (
+                    bstate & curses.BUTTON1_DOUBLE_CLICKED
+                    and hit is not None
+                    and in_box
+                ):
                     return visible[hit][:2]
-                elif bstate & curses.BUTTON1_CLICKED and hit is not None:
+                elif bstate & curses.BUTTON1_CLICKED and hit is not None and in_box:
                     cur = hit
             # Guard discipline: on filter-capable menus the printable letters
             # j/k belong to the filter, because the documented contract is
@@ -1591,6 +1630,11 @@ def tui_select(
             return res
     # Fallback
     display, mapping, max_n = build_fallback(sections, aliases, letter_keys)
+    # The menu advertises q as Quit (the hint below, and the curses menu
+    # quits on q/Q): default an unclaimed q to Quit so the advertised key
+    # actually works (#19). Explicit host assignments keep theirs, and
+    # fallback_input lowercases input, so one registration covers Q too.
+    mapping.setdefault("q", None)
     box_menu(title, display)
     return fallback_input(f"  Select [1-{max_n}/q]: ", mapping)
 
@@ -1678,18 +1722,26 @@ def _match_lines(
 def _match_span(line: str, query: str) -> tuple[int, int] | None:
     """(start, end) code-point indexes of ``query``'s first casefold
     occurrence in ``line``, for the pager's highlight; None when no match.
-    When casefolding changes the string's length (rare characters), None
-    too: the coordinates would misalign the highlight (the jump and the
-    match counter still work)."""
+    Casefold can change a line's length (ß folds to "ss"), so when it does
+    the folded hit maps back through per-character folds: highlighting
+    either bailed with None or landed one short (#23). A query spanning one
+    character's multi-character fold highlights that character whole, which
+    is the honest span."""
     if not query:
         return None
+    q = query.casefold()
     folded = line.casefold()
-    if len(folded) != len(line):
-        return None
-    idx = folded.find(query.casefold())
+    idx = folded.find(q)
     if idx < 0:
         return None
-    return (idx, idx + len(query))
+    if len(folded) == len(line):
+        # Every character folded to exactly one character, so folded
+        # indexes are line indexes.
+        return (idx, idx + len(q))
+    spans: list[tuple[int, int]] = []
+    for i, ch in enumerate(line):
+        spans.extend((i, i + 1) for _ in ch.casefold())
+    return (spans[idx][0], spans[idx + len(q) - 1][1])
 
 
 def _page_text(content: str) -> None:
@@ -2007,7 +2059,9 @@ def reset_terminal() -> None:
     sane` there is pointless churn, and this used to run unconditionally."""
     if _SCREEN is not None:
         return
-    if not _CURSES_TOUCHED or not sys.stdin.isatty():
+    if not _CURSES_TOUCHED or sys.stdin is None or not sys.stdin.isatty():
+        # A None stdin is the closed-fd-0 twin of #20's closed stdout: the
+        # recovery call degrades, never crashes on a missing isatty.
         return
     try:
         subprocess.run(["stty", "sane"], stdin=sys.stdin, check=False)
