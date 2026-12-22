@@ -6,3 +6,4 @@ tag_message.txt
 .ruff_cache/
 dist/
 *.egg-info/
+uv.lock

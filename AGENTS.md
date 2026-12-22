@@ -13,8 +13,9 @@ Any breaking changes to `vir-tui` MUST be cascaded to the following applications
 3. `bindery-cli` (PyPI floor `vir-tui>=2.6.0`, gated `python_version >= '3.14'`)
 
 - This is a generalized library. Do NOT hardcode domain menus. Pass them via `tui_select`.
-- **Theme overrides**: hosts remap color pairs and box glyphs through `configure_theme(color_pairs=..., glyphs=...)` (semantic names, validated); never edit the `_CP_*` ids or glyph defaults for one host's sake.
-- **Test story**: run the suite as `PYTHONPATH=src python -m pytest tests/`. A bare pytest from the repo root silently imports the stale ambient site-packages install and tests nothing that changed.
+- **Theme overrides**: hosts pick a preset (`preset=...` or `VIR_TUI_THEME`) or remap color pairs and box glyphs through `configure_theme(preset=..., color_pairs=..., glyphs=...)` (semantic names, validated); never edit the `_CP_*` ids or glyph defaults for one host's sake.
+- **Test story**: run the suite as `PYTHONPATH=src python -m pytest tests/`, plus `ruff check src/ tests/` and `ruff format --check src/ tests/` (matching CI). A bare pytest from the repo root silently imports the stale ambient site-packages install and tests nothing that changed.
+- **Version carriers**: `VERSION` and `pyproject.toml` are the only version files (`uv.lock` is not tracked in this zero-dependency repo).
 
 ## Release flow
 

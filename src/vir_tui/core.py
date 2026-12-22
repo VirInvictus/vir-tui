@@ -5,12 +5,17 @@ is not."""
 
 import os
 import sys
+import unicodedata
+from collections.abc import Iterable, Iterator
+from typing import Any, Self, TextIO
 
 try:
-    from tqdm import tqdm
+    from tqdm import tqdm as _real_tqdm  # type: ignore[import-untyped]
+
+    tqdm: Any = _real_tqdm
 except ImportError:
     # Minimal fallback if tqdm is missing
-    class tqdm:
+    class _TqdmStub:
         """Minimal stand-in for the real tqdm: iteration counting, an
         optional description line, update()/close()/set_description(), the
         write() classmethod, and the real tqdm's context-manager shape
@@ -20,14 +25,14 @@ except ImportError:
 
         def __init__(
             self,
-            iterable=None,
-            desc=None,
-            disable=False,
-            total=None,
-            unit="it",
-            leave=True,
-            **kwargs,
-        ):
+            iterable: Iterable[Any] | None = None,
+            desc: str | None = None,
+            disable: bool = False,
+            total: int | None = None,
+            unit: str = "it",
+            leave: bool = True,
+            **kwargs: Any,
+        ) -> None:
             self.iterable = iterable
             self.desc = desc
             self.disable = disable
@@ -38,35 +43,57 @@ except ImportError:
             if not self.disable and self.desc:
                 print(f"{self.desc}...", file=sys.stderr)
 
-        def __iter__(self):
+        def __iter__(self) -> Iterator[Any]:
             if self.iterable is None:
                 return  # a bare `return self` inside a generator body is a bug
             for item in self.iterable:
                 yield item
                 self.update(1)
 
-        def __enter__(self):
+        def __enter__(self) -> Self:
             return self
 
-        def __exit__(self, *exc):
+        def __exit__(self, *exc: object) -> None:
             self.close()
 
-        def update(self, n=1):
+        def update(self, n: int = 1) -> None:
             self.n += n
 
-        def close(self):
+        def close(self) -> None:
             if not self.disable and self.leave and self.total is not None:
                 print(f"Finished {self.n}/{self.total} {self.unit}", file=sys.stderr)
 
-        def set_description(self, desc):
+        def set_description(self, desc: str | None) -> None:
             self.desc = desc
 
-        def set_postfix(self, **kwargs):
+        def set_postfix(self, **kwargs: Any) -> None:
             pass
 
         @staticmethod
-        def write(s, file=None, end="\n"):
+        def write(s: str, file: TextIO | None = None, end: str = "\n") -> None:
             print(s, file=file or sys.stdout, end=end)
+
+    _TqdmStub.__name__ = "tqdm"
+    _TqdmStub.__qualname__ = "tqdm"
+    tqdm = _TqdmStub
+
+
+def _char_cells(ch: str) -> int:
+    """Display cells one character occupies: East Asian wide/fullwidth
+    characters take 2, zero-width marks and format characters take 0
+    (some of them, like the variation selectors, carry combining class 0
+    and a combining check alone would count them as a full cell), and
+    everything else 1."""
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _cell_width(text: str) -> int:
+    """Display cells ``text`` occupies. Every width computation in the
+    widgets goes through this so CJK labels pad, center, pan, and truncate
+    by what the terminal actually shows instead of by code points."""
+    return sum(_char_cells(ch) for ch in text)
 
 
 # ANSI Colors
@@ -156,14 +183,20 @@ def dry_run(msg: str) -> str:
 def print_header(title: str) -> None:
     if _active_theme() == "hacker":
         # A dim-green scanline frame around a bright-green readout label;
-        # the title stays visible even when a long label eats the rails.
+        # measured in display cells so CJK and long titles keep the top
+        # rail, centered title, and bottom rail aligned (#44).
         inner = f"[ {title} ]"
-        fill = max(2, 60 - len(inner) - 2)
+        inner_cells = _cell_width(inner)
+        fill = max(2, 60 - inner_cells - 2)
         left = fill // 2
         right = fill - left
+        width = inner_cells + fill + 2
+        pad = max(0, width - _cell_width(title))
+        t_left = pad // 2
+        t_right = pad - t_left
         tqdm.write(color(f"\n╔{'═' * left}{inner}{'═' * right}╗", GREEN_DIM))
-        tqdm.write(color(f"{title.center(60)}", BOLD + GREEN_BRIGHT))
-        tqdm.write(color(f"╚{'═' * (60 - 2)}╝", GREEN_DIM))
+        tqdm.write(color(f"{' ' * t_left}{title}{' ' * t_right}", BOLD + GREEN_BRIGHT))
+        tqdm.write(color(f"╚{'═' * (width - 2)}╝", GREEN_DIM))
         return
     tqdm.write(color(f"\n{'=' * 60}", BOLD))
     tqdm.write(color(f"{title}", BOLD + CYAN))
@@ -174,7 +207,8 @@ def print_summary(stats: dict[str, object]) -> None:
     if _active_theme() == "hacker":
         tqdm.write(color("\n[ READOUT ]", GREEN_DIM))
         for k, v in stats.items():
-            if isinstance(v, int) and v > 0:
+            # bool subclasses int: True must not highlight as a positive count (#44).
+            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
                 tqdm.write(f"  {k}: {color(str(v), GREEN_BRIGHT)}")
             else:
                 tqdm.write(f"  {k}: {v}")
@@ -182,7 +216,7 @@ def print_summary(stats: dict[str, object]) -> None:
         return
     tqdm.write(color("\n--- SUMMARY ---", BOLD))
     for k, v in stats.items():
-        if isinstance(v, int) and v > 0:
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
             tqdm.write(f"  {k}: {color(str(v), GREEN)}")
         else:
             tqdm.write(f"  {k}: {v}")

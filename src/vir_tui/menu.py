@@ -16,10 +16,9 @@ import subprocess
 import sys
 import time
 import traceback
-import unicodedata
 from contextlib import contextmanager
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, TypedDict
 from collections.abc import Callable, Iterator
 
 try:
@@ -30,6 +29,7 @@ except ImportError:
     HAVE_CURSES = False
 
 if TYPE_CHECKING:
+    import curses
     from curses import window as _CursesWindow
 elif HAVE_CURSES:
     # Runtime binding so introspection (inspect.signature,
@@ -71,7 +71,7 @@ _USE_CURSES = HAVE_CURSES and _fd_is_tty(0) and _fd_is_tty(1)
 # longer flash to the shell between widgets (each widget used to be its own
 # curses.wrapper init/teardown). None when no session owns a screen — widgets
 # invoked directly then fall back to a one-shot wrapper session.
-_SCREEN = None
+_SCREEN: _CursesWindow | None = None
 
 # Set for good once anything opens a curses surface in this process (a
 # session screen or a one-shot widget boot): reset_terminal only repairs
@@ -79,17 +79,16 @@ _SCREEN = None
 _CURSES_TOUCHED = False
 
 
-def _with_screen(fn):
+def _with_screen[T](fn: Callable[[_CursesWindow], T]) -> T:
     """Run a widget body against the session's persistent screen, or in a
     one-shot curses.wrapper session when no session owns one. Colors are
     initialized here (or in open_screen), not per widget."""
     if _SCREEN is not None:
         return fn(_SCREEN)
 
-    def _boot(stdscr):
+    def _boot(stdscr: _CursesWindow) -> T:
         global _SCREEN, _CURSES_TOUCHED
         _CURSES_TOUCHED = True
-        _seed_env_theme()
         _init_tui_colors()
         _enable_mouse()
         # Publish the one-shot screen for the wrapper's duration: a nested
@@ -125,7 +124,6 @@ def open_screen() -> _CursesWindow | None:
         curses.noecho()
         curses.cbreak()
         stdscr.keypad(True)
-        _seed_env_theme()
         _init_tui_colors()
         _enable_mouse()
         _SCREEN = stdscr
@@ -411,20 +409,31 @@ def flash(msg: str) -> None:
     does not justify the full-screen pager notify() runs. Prints in text
     mode."""
 
-    def _run(stdscr) -> None:
+    def _run(stdscr: _CursesWindow) -> None:
         _curs_set(0)
-        stdscr.erase()
-        h, w = stdscr.getmaxyx()
-        text = f"  {msg}  "
-        _safe_addstr(
-            stdscr,
-            h - 1,
-            max(0, (w - _cell_width(text)) // 2),
-            text,
-            curses.color_pair(_CP_HINT) | curses.A_REVERSE,
-        )
-        stdscr.refresh()
-        stdscr.get_wch()  # any key dismisses
+        text = f"  {_single_line(msg)}  "
+        while True:
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            # Narrow panes: truncate to fit row h-1 without touching the
+            # bottom-right corner cell where curses raises on scroll-advance;
+            # normal widths stay byte-identical (#36).
+            if _cell_width(text) >= w:
+                draw_text = _fit_cells(text, max(0, w - 1))
+            else:
+                draw_text = text
+            _safe_addstr(
+                stdscr,
+                h - 1,
+                max(0, (w - _cell_width(draw_text)) // 2),
+                draw_text,
+                curses.color_pair(_CP_HINT) | curses.A_REVERSE,
+            )
+            stdscr.refresh()
+            # Keep waiting across terminal resizes so the notice redraws at
+            # the new geometry instead of dismissing unread (#43).
+            if stdscr.get_wch() != curses.KEY_RESIZE:
+                return
 
     if _USE_CURSES:
         # No KeyboardInterrupt handler: swallowing it made Ctrl-C during
@@ -440,7 +449,9 @@ def flash(msg: str) -> None:
         print(f"  {msg}")
 
 
-def box_menu(title: str, sections: list, width: int = 44) -> None:
+def box_menu(
+    title: str, sections: list[tuple[str, list[str]]], width: int = 44
+) -> None:
     """Fallback text menu for environments without curses. Drawn through
     the shared cell helpers and the themed glyph table like the curses
     boxes: hardcoded glyphs ignored configure_theme, and code-point
@@ -449,7 +460,12 @@ def box_menu(title: str, sections: list, width: int = 44) -> None:
     iw = width - 4  # inner cells between "║ " and " ║"
     print("\n  " + _glyph("tl") + _hfill(_glyph("hline"), hw) + _glyph("tr"))
     print(
-        "  " + _glyph("vline") + " " + _center_cells(title, iw) + " " + _glyph("vline")
+        "  "
+        + _glyph("vline")
+        + " "
+        + _center_cells(_single_line(title), iw)
+        + " "
+        + _glyph("vline")
     )
     print("  " + _glyph("join_l") + _hfill(_glyph("hline"), hw) + _glyph("join_r"))
     first = True
@@ -467,7 +483,7 @@ def box_menu(title: str, sections: list, width: int = 44) -> None:
                 "  "
                 + _glyph("vline")
                 + "  "
-                + _pad_cells(header, iw - 1)
+                + _pad_cells(_single_line(header), iw - 1)
                 + " "
                 + _glyph("vline")
             )
@@ -476,7 +492,7 @@ def box_menu(title: str, sections: list, width: int = 44) -> None:
                 "  "
                 + _glyph("vline")
                 + "    "
-                + _pad_cells(item, iw - 3)
+                + _pad_cells(_single_line(item), iw - 3)
                 + " "
                 + _glyph("vline")
             )
@@ -533,10 +549,10 @@ _BUILTIN_PAIRS: dict[str, tuple[int, int]] = {}
 
 def _builtin_pairs() -> dict[str, tuple[int, int]]:
     if not _BUILTIN_PAIRS:
-        # curses' color constants are fixed integers (black 0, green 2,
-        # cyan 3); the literals keep the presets importable on
-        # curses-less interpreters.
-        c = curses.COLOR_CYAN if HAVE_CURSES else 3
+        # curses' color constants are fixed integers (black 0, yellow 3,
+        # cyan 6, white 7); the literals keep the presets importable on
+        # curses-less interpreters (#52).
+        c = curses.COLOR_CYAN if HAVE_CURSES else 6
         k = curses.COLOR_BLACK if HAVE_CURSES else 0
         w = curses.COLOR_WHITE if HAVE_CURSES else 7
         _BUILTIN_PAIRS.update(
@@ -570,10 +586,16 @@ _GLYPH_DEFAULTS = {
 }
 _GLYPHS: dict[str, str] = {}
 
+
+class _ThemePreset(TypedDict):
+    color_pairs: dict[str, tuple[int, int]]
+    glyphs: dict[str, str]
+
+
 # Named presets (issue #12): a host picks a whole look instead of
 # hand-building pair/glyph maps. Pairs use the fixed curses integer ids
 # so the map builds on curses-less interpreters too.
-_THEME_PRESETS: dict[str, dict[str, dict]] = {
+_THEME_PRESETS: dict[str, _ThemePreset] = {
     "default": {"color_pairs": {}, "glyphs": {}},
     "hacker": {
         "color_pairs": {
@@ -621,25 +643,6 @@ def available_themes() -> tuple[str, ...]:
     """Theme preset names configure_theme(preset=...) and VIR_TUI_THEME
     accept, so a host can wire a --theme choice straight into argparse."""
     return tuple(_THEME_PRESETS)
-
-
-def _seed_env_theme() -> None:
-    """Seed the environment-selected preset's glyph map (VIR_TUI_THEME)
-    for hosts that never call configure_theme. Runs at import and at every
-    curses boot; filling only names nothing has overridden keeps it
-    idempotent, and an explicit preset (even "default") always wins. Pair
-    overrides apply at the next color init, which layers them too."""
-    theme = _EXPLICIT_PRESET or _env_theme()
-    if theme == "default":
-        return
-    seed = _THEME_PRESETS[theme]["glyphs"]
-    _GLYPHS.update({k: v for k, v in seed.items() if k not in _GLYPHS})
-
-
-# Import-time seeding: the text fallback (box_menu) draws through _glyph()
-# without ever booting curses, so VIR_TUI_THEME must apply before any
-# widget runs, not just at screen boots.
-_seed_env_theme()
 
 
 def configure_theme(
@@ -731,7 +734,16 @@ def configure_theme(
 
 
 def _glyph(name: str) -> str:
-    return _GLYPHS.get(name) or _GLYPH_DEFAULTS[name]
+    """Resolve one glyph lazily through the same three layers _init_tui_colors
+    uses: explicit configure_theme overrides, active preset (explicit preset
+    or VIR_TUI_THEME), then built-in defaults (#52)."""
+    if name in _GLYPHS:
+        return _GLYPHS[name]
+    theme = _EXPLICIT_PRESET or _env_theme()
+    preset = _THEME_PRESETS.get(theme)
+    if preset is not None and name in preset["glyphs"]:
+        return preset["glyphs"][name]
+    return _GLYPH_DEFAULTS[name]
 
 
 def _init_tui_colors() -> None:
@@ -741,7 +753,8 @@ def _init_tui_colors() -> None:
     (an explicit configure_theme preset, else VIR_TUI_THEME), then
     configure_theme() overrides."""
     theme = _EXPLICIT_PRESET or _env_theme()
-    preset_pairs = _THEME_PRESETS.get(theme, {}).get("color_pairs", {})
+    preset = _THEME_PRESETS.get(theme)
+    preset_pairs = preset["color_pairs"] if preset is not None else {}
     defaults = {**_builtin_pairs(), **preset_pairs, **_PAIR_OVERRIDES}
     try:
         curses.start_color()
@@ -819,22 +832,26 @@ _TUI_INNER = _TUI_BOX_W - 2  # chars between the two ║ borders
 # =====================================
 
 
-def _char_cells(ch: str) -> int:
-    """Display cells one character occupies: East Asian wide/fullwidth
-    characters take 2, zero-width marks and format characters take 0
-    (some of them, like the variation selectors, carry combining class 0
-    and a combining check alone would count them as a full cell), and
-    everything else 1."""
-    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
-        return 0
-    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+_char_cells = core._char_cells
+_cell_width = core._cell_width
 
 
-def _cell_width(text: str) -> int:
-    """Display cells ``text`` occupies. Every width computation in the
-    widgets goes through this so CJK labels pad, center, pan, and truncate
-    by what the terminal actually shows instead of by code points."""
-    return sum(_char_cells(ch) for ch in text)
+def _single_line(text: str) -> str:
+    """Flatten control whitespace/characters for single-line framed rows so
+    embedded newlines or tabs in dynamic host labels cannot break box
+    borders (#47). Ordinary ASCII spaces are preserved intact."""
+    if not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        return text
+    text = text.replace("\r\n", "\n")
+    out: list[str] = []
+    for ch in text:
+        if ch in ("\r", "\n", "\t"):
+            out.append(" ")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            continue
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _fit_cells(text: str, width: int) -> str:
@@ -851,30 +868,46 @@ def _fit_cells(text: str, width: int) -> str:
     return "".join(out)
 
 
-def _slice_cells(text: str, start: int, width: int) -> str:
-    """The run of ``text`` starting ``start`` display cells in and at most
-    ``width`` cells wide (the pager's panning). A wide character straddling
-    either edge is dropped: half a glyph renders as garbage."""
-    out = []
+def _slice_cells_with_start(text: str, start: int, width: int) -> tuple[str, int]:
+    """Return ``(slice, actual_start)`` for the run of ``text`` starting at
+    display column ``start`` and at most ``width`` cells wide. A wide
+    character straddling ``start`` is skipped, so ``actual_start`` may be
+    ``start + 1``; zero-width marks whose base character was skipped before
+    ``start`` are dropped rather than emitted orphaned (#37)."""
+    out: list[str] = []
     pos = 0
+    actual_start = start
     for ch in text:
         w = _char_cells(ch)
         if pos < start:
             pos += w
             continue
+        if not out and w == 0 and start > 0:
+            continue
         if pos + w > start + width:
             break
+        if not out:
+            actual_start = pos
         out.append(ch)
         pos += w
-    return "".join(out)
+    return "".join(out), actual_start
+
+
+def _slice_cells(text: str, start: int, width: int) -> str:
+    """The run of ``text`` starting ``start`` display cells in and at most
+    ``width`` cells wide (the pager's panning). A wide character straddling
+    either edge is dropped: half a glyph renders as garbage."""
+    return _slice_cells_with_start(text, start, width)[0]
 
 
 def _tail_cells(text: str, width: int) -> str:
     """The last ``width`` display cells of ``text`` (the input field shows
-    the tail once the cursor passes it); wide characters never split."""
+    the tail once the cursor passes it); wide characters never split, and
+    orphaned leading zero-width marks whose base character did not fit are
+    stripped (#37)."""
     if width <= 0:
         return ""
-    out = []
+    out: list[str] = []
     used = 0
     for ch in reversed(text):
         w = _char_cells(ch)
@@ -882,6 +915,9 @@ def _tail_cells(text: str, width: int) -> str:
             break
         out.append(ch)
         used += w
+    if len(out) < len(text):
+        while out and _char_cells(out[-1]) == 0:
+            out.pop()
     return "".join(reversed(out))
 
 
@@ -914,7 +950,14 @@ def _hfill(glyph: str, cells: int) -> str:
 
 
 def _hborder(
-    stdscr, y: int, x: int, inner: int, left: str, mid: str, right: str, attr: int
+    stdscr: _CursesWindow,
+    y: int,
+    x: int,
+    inner: int,
+    left: str,
+    mid: str,
+    right: str,
+    attr: int,
 ) -> None:
     """One horizontal border row: corner glyphs around a fill of exactly
     ``inner`` display cells. Callers pass the width between the corners,
@@ -945,7 +988,7 @@ class ProgressBox:
 
     _MIN_REDRAW_S = 0.1
 
-    def __init__(self, total: int, desc: str = ""):
+    def __init__(self, total: int, desc: str = "") -> None:
         self.total = max(0, int(total))
         self.desc = desc
         self.current = 0
@@ -963,11 +1006,13 @@ class ProgressBox:
     def update(self, n: int = 1) -> None:
         if self._closed:
             return
+        prev = self.current
         self.current += n
-        if (
-            self.current >= self.total
-            or time.monotonic() - self._last_draw >= self._MIN_REDRAW_S
-        ):
+        # Bypass the throttle only on the single crossing into completion for
+        # a positive total; total == 0 and over-budget updates stay throttled
+        # and close() flushes any dirty final count (#38).
+        reached_total = self.total > 0 and prev < self.total <= self.current
+        if reached_total or time.monotonic() - self._last_draw >= self._MIN_REDRAW_S:
             self.draw()
         else:
             # Throttled away: the new count is not on screen yet.
@@ -1002,7 +1047,7 @@ class ProgressBox:
     def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
     def _text_line(self) -> str:
@@ -1014,9 +1059,8 @@ class ProgressBox:
         bar_len = 30
         filled = int(bar_len * percent)
         bar = _glyph("block") * filled + _glyph("block_light") * (bar_len - filled)
-        return (
-            f"{self.desc}: |{bar}| {self.current}/{self.total} ({percent * 100:.0f}%)"
-        )
+        desc = _single_line(self.desc)
+        return f"{desc}: |{bar}| {self.current}/{self.total} ({percent * 100:.0f}%)"
 
     def draw(self) -> None:
         self._dirty = False
@@ -1025,7 +1069,7 @@ class ProgressBox:
         try:
             if scr is not None:
                 self._draw_curses(scr)
-            elif sys.stdout.isatty():
+            elif sys.stdout is not None and sys.stdout.isatty():
                 # Erase to end-of-line so a shorter description cannot leave
                 # residue; the single terminating newline belongs to close().
                 sys.stdout.write("\r" + self._text_line() + "\033[K")
@@ -1034,7 +1078,7 @@ class ProgressBox:
             # curses.error, or curses missing entirely: progress is cosmetic.
             pass
 
-    def _draw_curses(self, s) -> None:
+    def _draw_curses(self, s: _CursesWindow) -> None:
         import curses
 
         _w = s.getmaxyx()[1]
@@ -1054,7 +1098,7 @@ class ProgressBox:
             s,
             y + 1,
             bx + 1,
-            _pad_cells(f" {self.desc}", inner),
+            _pad_cells(f" {_single_line(self.desc)}", inner),
             curses.color_pair(_CP_HEADER) | curses.A_BOLD,
         )
         _safe_addstr(s, y + 1, bx + box_w - 1, _glyph("vline"), fa)
@@ -1137,9 +1181,9 @@ safe_addstr = _safe_addstr
 
 def _tui_select(
     title: str,
-    sections: list,
+    sections: list[tuple[str, list[str]]],
     hints: str = _SELECT_HINTS,
-) -> tuple | None:
+) -> tuple[int, int] | str | None:
     """Full-screen arrow-key menu using curses.
 
     On menus of ``_FILTER_MIN_ITEMS``+ entries, printable characters type a
@@ -1204,8 +1248,16 @@ def _tui_select(
         scrolled = shown < len(plan)
         if scrolled:
             first_row = max(0, min(first_row, len(plan) - shown))
-            if sel_plan < first_row:
-                first_row = sel_plan
+            # Include the section header directly above a section's first item
+            # when scrolling upward so the top header stays reachable after
+            # scrolling past it or wrapping around (#39). Guard shown >= 2 so
+            # a 1-row terminal never displaces the selected item.
+            header_above = (
+                sel_plan > 0 and plan[sel_plan - 1][0] == "header" and shown >= 2
+            )
+            target_top = sel_plan - 1 if header_above else sel_plan
+            if target_top < first_row:
+                first_row = target_top
             elif sel_plan >= first_row + shown:
                 first_row = sel_plan - shown + 1
         else:
@@ -1222,7 +1274,7 @@ def _tui_select(
             stdscr,
             y,
             bx + 1,
-            _center_cells(f" {title} ", inner),
+            _center_cells(f" {_single_line(title)} ", inner),
             curses.color_pair(_CP_TITLE) | curses.A_BOLD,
         )
         _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
@@ -1253,7 +1305,7 @@ def _tui_select(
                     fa,
                 )
             elif kind == "header":
-                content = _pad_cells(f"  {payload}", inner)
+                content = _pad_cells(f"  {_single_line(payload)}", inner)
                 _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
                 _safe_addstr(
                     stdscr,
@@ -1266,12 +1318,13 @@ def _tui_select(
             else:
                 vi = payload
                 _si, _ii, label = visible[vi]
+                clean_label = _single_line(label)
                 is_sel = vi == cur
                 if is_sel:
-                    text = f" {_glyph('pointer')} {label}"
+                    text = f" {_glyph('pointer')} {clean_label}"
                     attr = curses.color_pair(_CP_SELECTED) | curses.A_BOLD
                 else:
-                    text = f"   {label}"
+                    text = f"   {clean_label}"
                     attr = curses.color_pair(_CP_ITEM)
                 padded = _pad_cells(text, inner)
                 _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
@@ -1312,7 +1365,7 @@ def _tui_select(
         stdscr.refresh()
         return row_map, first_row
 
-    def _run(stdscr) -> tuple | None:
+    def _run(stdscr: _CursesWindow) -> tuple[int, int] | None:
         _curs_set(0)
         cur = 0
         query = ""
@@ -1439,7 +1492,7 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
             )
             y += 1
 
-            padded_lbl = _pad_cells(f"  {label}", inner)
+            padded_lbl = _pad_cells(f"  {_single_line(label)}", inner)
             _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
             _safe_addstr(
                 stdscr,
@@ -1536,39 +1589,45 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
 def _tui_pause() -> None:
     BOX_W = _TUI_BOX_W
 
-    def _run(stdscr) -> None:
+    def _run(stdscr: _CursesWindow) -> None:
         _curs_set(0)
 
-        stdscr.erase()
-        h, w = stdscr.getmaxyx()
-        # Same narrow-pane rule as the menu and prompt (#26).
-        box_w = min(BOX_W, w)
-        inner = box_w - 2
-        bx = max(0, (w - box_w) // 2)
-        fa = curses.color_pair(_CP_FRAME)
-
-        y = max(0, (h - 5) // 2)
-
-        _hborder(stdscr, y, bx, inner, _glyph("tl"), _glyph("hline"), _glyph("tr"), fa)
-        y += 1
-
-        msg = "Press Enter to continue\u2026"
-        padded = _center_cells(f" {msg} ", inner)
-        _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
-        _safe_addstr(
-            stdscr,
-            y,
-            bx + 1,
-            padded,
-            curses.color_pair(_CP_TITLE) | curses.A_BOLD,
-        )
-        _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
-        y += 1
-
-        _hborder(stdscr, y, bx, inner, _glyph("bl"), _glyph("hline"), _glyph("br"), fa)
-        stdscr.refresh()
-
         while True:
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            # Same narrow-pane rule as the menu and prompt (#26).
+            box_w = min(BOX_W, w)
+            inner = box_w - 2
+            bx = max(0, (w - box_w) // 2)
+            fa = curses.color_pair(_CP_FRAME)
+
+            y = max(0, (h - 5) // 2)
+
+            _hborder(
+                stdscr, y, bx, inner, _glyph("tl"), _glyph("hline"), _glyph("tr"), fa
+            )
+            y += 1
+
+            msg = "Press Enter to continue\u2026"
+            padded = _center_cells(f" {msg} ", inner)
+            _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
+            _safe_addstr(
+                stdscr,
+                y,
+                bx + 1,
+                padded,
+                curses.color_pair(_CP_TITLE) | curses.A_BOLD,
+            )
+            _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
+            y += 1
+
+            _hborder(
+                stdscr, y, bx, inner, _glyph("bl"), _glyph("hline"), _glyph("br"), fa
+            )
+            stdscr.refresh()
+
+            # Redraw on KEY_RESIZE so the centered box follows terminal
+            # resizes instead of staying clipped at the old size (#43).
             key = stdscr.get_wch()
             if key in (curses.KEY_ENTER, 10, 13, "\n", "\r", "q", "Q", 27, "\x1b"):
                 return
@@ -1678,7 +1737,13 @@ def tui_select(
     # fallback_input lowercases input, so one registration covers Q too.
     mapping.setdefault("q", None)
     box_menu(title, display)
-    return fallback_input(f"  Select [1-{max_n}/q]: ", mapping)
+    if max_n > 0:
+        prompt = f"  Select [1-{max_n}/q]: "
+    elif len(mapping) > 1:
+        prompt = "  Select [key/q]: "
+    else:
+        prompt = "  Select [q]: "
+    return fallback_input(prompt, mapping)
 
 
 # =====================================
@@ -1687,7 +1752,7 @@ def tui_select(
 
 
 def _draw_runs(
-    stdscr,
+    stdscr: _CursesWindow,
     y: int,
     cx: int,
     seg: str,
@@ -1856,7 +1921,7 @@ def tui_page(title: str, content: str) -> None:
                 stdscr,
                 0,
                 bx + 2,
-                _fit_cells(f" {title} ", max(0, content_w - 4)),
+                _fit_cells(f" {_single_line(title)} ", max(0, content_w - 4)),
                 curses.color_pair(_CP_TITLE) | curses.A_BOLD,
             )
             _hborder(
@@ -1877,11 +1942,18 @@ def tui_page(title: str, content: str) -> None:
                 position = f"line {top + 1}/{len(lines)} · {match_count} "
                 position += "match" if match_count == 1 else "matches"
                 hints = position + "  " + hints
+            # Narrow panes: truncate deterministically before the bottom-right
+            # corner cell (h-1, w-1) so hints never overflow or drop on
+            # curses.error; normal widths stay byte-identical (#36).
+            if _cell_width(hints) >= w:
+                hints_draw = _fit_cells(hints, max(0, w - 1))
+            else:
+                hints_draw = hints
             _safe_addstr(
                 stdscr,
                 h - 1,
-                max(0, (w - _cell_width(hints)) // 2),
-                hints,
+                max(0, (w - _cell_width(hints_draw)) // 2),
+                hints_draw,
                 curses.color_pair(_CP_HINT) | curses.A_DIM,
             )
 
@@ -1902,13 +1974,18 @@ def tui_page(title: str, content: str) -> None:
                     # slicing: each visible line is sliced exactly once per
                     # frame (the first cut sliced it twice, #9).
                     clipped_right = cells - doc_start > avail
-                    seg = _slice_cells(
+                    seg, actual_start = _slice_cells_with_start(
                         ln, doc_start, avail - 1 if clipped_right else avail
                     )
                     prefix = "…" if left and seg else ""
                     suffix = "…" if clipped_right and seg else ""
                     span = _match_span(ln, query) if query else None
-                    cx = bx + 2 + _cell_width(prefix)
+                    # When a wide character straddles doc_start, actual_start
+                    # is doc_start + 1; offset the draw column and match bounds
+                    # by that cell so highlights and cross-line columns stay
+                    # aligned (#37).
+                    lead = actual_start - doc_start if seg else 0
+                    cx = bx + 2 + _cell_width(prefix) + lead
                     # The suffix column is measured, never inherited from the
                     # draw cursor: the highlight loop's cx stops at the last
                     # run's start, and the plain path never advances it, so
@@ -1923,14 +2000,14 @@ def tui_page(title: str, content: str) -> None:
                         # Draw in runs so the matched cells render reversed;
                         # a wide character straddling the match edge renders
                         # whole in the run it starts. `a`/`b` are match
-                        # bounds in viewport columns relative to the content
-                        # start; matches reaching in from off-screen left or
-                        # running past the right edge clip naturally. Runs
-                        # accumulate in a list with a running cell width:
-                        # per-character concatenation plus a width rescan
-                        # per flush showed on long highlighted lines (#9).
+                        # bounds in viewport columns relative to actual_start;
+                        # matches reaching in from off-screen left or running
+                        # past the right edge clip naturally. Runs accumulate
+                        # in a list with a running cell width: per-character
+                        # concatenation plus a width rescan per flush showed on
+                        # long highlighted lines (#9).
                         mstart, mend = span
-                        a = _cell_width(ln[:mstart]) - doc_start
+                        a = _cell_width(ln[:mstart]) - actual_start
                         b = a + _cell_width(ln[mstart:mend])
                         _draw_runs(
                             stdscr,
@@ -2076,11 +2153,13 @@ def run_with_capture(
     if isinstance(result, str) and result:
         text += result + "\n"
 
-    out_text = out.getvalue().strip()
+    raw_out = out.getvalue()
+    out_text = raw_out.strip("\r\n") if raw_out.strip() else ""
     if out_text:
         text += out_text + "\n"
 
-    err_text = err.getvalue().strip()
+    raw_err = err.getvalue()
+    err_text = raw_err.strip("\r\n") if raw_err.strip() else ""
     if err_text:
         text += "\n[Errors/Warnings]:\n" + err_text + "\n"
 
@@ -2089,7 +2168,9 @@ def run_with_capture(
         # when the mode died or was cancelled before finishing.
         text += "\n" + footer + "\n"
 
-    text = text.strip()
+    # Trim vertical line breaks only so line 1 keeps horizontal indentation
+    # while whitespace-only output still routes to _pause() (#42).
+    text = text.strip("\r\n") if text.strip() else ""
     if text:
         tui_page(title, text)
     else:

@@ -33,6 +33,15 @@ parked below.
   (every box fits the terminal), #32 public session/capture typing matching
   the runtime contracts, #33 the capture implicit-reset cut, and #35 direct
   capture test coverage.
+- **2.7.1 (2026-12-22 issue sweep, batch 1)**: #36-#45, #47-#49, #52-#54:
+  panned CJK highlight alignment and combining-mark slicing, ProgressBox
+  throttling at zero/over-budget, scrolled menu top-header restoration,
+  package `__all__` and complete internal typing, fallback prompt range on
+  zero-numbered menus, capture line-1 indentation, `KEY_RESIZE` redraws and
+  narrow-pane hints on `flash`/`pause`/`tui_page`, hacker header cell-width
+  alignment and summary bool guard, control-whitespace flattening, lazy
+  `VIR_TUI_THEME` glyph resolution, curses ProgressBox/helper tests, and
+  docs/repo cleanup (`project.done` and `uv.lock` removed).
 
 ## Open / parked
 

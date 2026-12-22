@@ -16,7 +16,7 @@ Used by [CalibreQuarry](https://github.com/VirInvictus/CalibreQuarry) and [latti
 pip install vir-tui
 ```
 
-Requires **Python 3.14+**: the package uses PEP 758 unparenthesized exception groups, which are a `SyntaxError` on older interpreters. There are no dependencies; when `tqdm` is installed it is re-exported, otherwise a minimal stub is provided. The package is fully type-annotated and ships a `py.typed` marker.
+Requires **Python 3.14+**: the package uses PEP 758 unparenthesized `except` clauses, which are a `SyntaxError` on older interpreters. There are no dependencies; when `tqdm` is installed it is re-exported, otherwise a minimal stub is provided. The package is fully type-annotated and ships a `py.typed` marker.
 
 ## Usage
 
@@ -48,9 +48,9 @@ Every widget degrades to plain text without curses or a TTY: menus become number
 - **Sessions**: `interactive_session()` context manager owning the curses screen lifecycle (open, degrade, close, KeyboardInterrupt cleanup); `tui_active()` and `text_mode()` report the state, and the formatters drop ANSI while a session owns the terminal.
 - **Formatters**: consistent `success`, `info`, `warn`, `error` styling across apps.
 - **Prompts**: `ask`, `ask_yn`, `confirm`, `prompt_int`, `prompt_float`, `prompt_out`, `prompt_path`, plus `out_note` for "where did my report go" footers and `flash()` for one-line notices.
-- **Capture**: `run_with_capture` wrapper for redirecting stdout/stderr into a temporary scrolling buffer while a background task runs, rendering a header/footer on top.
+- **Capture**: `run_with_capture` runs a callable synchronously while buffering its stdout and stderr in memory, then opens `tui_page` on the captured output (appending `footer` on success, or pausing when empty).
 
-See [API.md](API.md) for the full exported surface and [spec.md](spec.md) for the contract.
+See [API.md](https://github.com/VirInvictus/vir-tui/blob/main/API.md) for the full exported surface and [spec.md](https://github.com/VirInvictus/vir-tui/blob/main/spec.md) for the contract.
 
 ## Support
 

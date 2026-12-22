@@ -192,9 +192,13 @@ def _clean_overrides():
     """Every test sees default theming; overrides never leak between tests."""
     menu._GLYPHS.clear()
     menu._PAIR_OVERRIDES.clear()
+    menu._EXPLICIT_PRESET = None
+    core._set_cli_theme(None)
     yield
     menu._GLYPHS.clear()
     menu._PAIR_OVERRIDES.clear()
+    menu._EXPLICIT_PRESET = None
+    core._set_cli_theme(None)
 
 
 def test_configure_theme_glyph_override_applies_and_validates():
@@ -2170,3 +2174,420 @@ def test_normal_width_keeps_the_fixed_layout(monkeypatch, one_shot_screen):
         if t.startswith(menu._glyph("tl")) and t.endswith(menu._glyph("tr"))
     ]
     assert borders and menu._cell_width(borders[0]) == menu._TUI_BOX_W
+
+
+# --- Batch 1 (2.7.1: #36-#45, #47, #52, #53) ---------------------------------
+
+
+def test_flash_and_pager_hints_truncate_in_narrow_pane(monkeypatch, one_shot_screen):
+    # #36: flash notices and pager hints must truncate cleanly inside narrow
+    # panes without touching the bottom-right corner cell (h-1, w-1), while
+    # normal widths keep their exact bytes.
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+
+    one_shot_screen.w = 18
+    one_shot_screen.keys = iter([" "])
+    menu.flash("Not found: /very/long/path/to/file.epub")
+    assert one_shot_screen.drawn
+    for _y, x, t in one_shot_screen.drawn:
+        assert x + menu._cell_width(t) < 18
+
+    one_shot_screen.drawn.clear()
+    one_shot_screen.keys = iter(["q"])
+    menu.tui_page("T", "hello")
+    last_row = [(x, t) for y, x, t in one_shot_screen.drawn if y == 23]
+    assert last_row
+    for x, t in last_row:
+        assert x + menu._cell_width(t) < 18
+
+    # Normal 80-column pane stays byte-identical.
+    one_shot_screen.drawn.clear()
+    one_shot_screen.w = 80
+    one_shot_screen.keys = iter(["q"])
+    menu.tui_page("T", "hello")
+    hints = [t for y, _x, t in one_shot_screen.drawn if y == 23]
+    assert hints == [
+        "↑↓ Scroll  ←→ Pan  / Search  n/N Match  g/G Top/Bottom  q/Esc Close"
+    ]
+
+
+def test_pager_panned_cjk_highlight_stays_aligned(monkeypatch):
+    # #37: panning onto a straddling CJK wide char must keep the search
+    # highlight aligned to the matched characters rather than shifting right.
+    runs: list[tuple[int, int, str, int]] = []
+
+    class _AttrScr(_FakeScr):
+        def addstr(self, y, x, text, attr=0):
+            runs.append((y, x, text, attr))
+
+    scr = _AttrScr(["/", "l", "q"], h=24, w=46)
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
+    monkeypatch.setattr(menu.curses, "wrapper", lambda boot: boot(scr))
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: "ABC")
+
+    ln = "X" * 8 + "日本語ABCZZZ" + "Y" * 40
+    menu.tui_page("T", ln)
+    reversed_runs = [
+        t for y, _x, t, attr in runs if y == 1 and (attr & menu.curses.A_REVERSE)
+    ]
+    assert reversed_runs
+    assert reversed_runs[-1] == "ABC"
+
+
+def test_slice_and_tail_drop_orphaned_combining_marks():
+    # #37: zero-width combining marks whose base character was skipped or
+    # truncated must not be emitted orphaned at index 0, while intact clusters
+    # inside the slice/tail remain preserved.
+    assert menu._slice_cells("e\u0301bc", 1, 2) == "bc"
+    assert menu._tail_cells("e\u0301abc", 3) == "abc"
+    assert menu._slice_cells("e\u0301bc", 0, 2) == "e\u0301b"
+    assert menu._tail_cells("ae\u0301bc", 3) == "e\u0301bc"
+
+
+def test_progressbox_update_stays_throttled_at_zero_and_over_budget(monkeypatch):
+    # #38: total == 0 and over-budget updates must remain throttled instead
+    # of firing a full redraw on every update; crossing into positive total
+    # still draws immediately and close() flushes any dirty final count.
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    draws: list[int] = []
+    orig_draw = menu.ProgressBox.draw
+
+    def spy(self):
+        draws.append(self.current)
+        orig_draw(self)
+
+    monkeypatch.setattr(menu.ProgressBox, "draw", spy)
+
+    with menu.progress_box(0, "Zero") as bar:
+        for _ in range(100):
+            bar.update()
+    assert len(draws) < 10
+    assert draws[-1] == 100  # close() flushed final dirty count
+
+    draws.clear()
+    with menu.progress_box(5, "Under") as bar:
+        for _ in range(100):
+            bar.update()
+    assert len(draws) < 10
+    assert 5 in draws  # exact crossing into positive total drew immediately
+    assert draws[-1] == 100  # close() flushed final over-budget count
+
+
+def test_scrolled_menu_restores_first_section_header_on_wrap_and_upward_scroll(
+    monkeypatch,
+):
+    # #39: scrolling past or wrapping around a tall menu must still bring
+    # the first section header back when returning to item 0, while a 1-row
+    # viewport keeps the selected item visible.
+    class _ClearScr(_FakeScr):
+        def erase(self):
+            self.drawn.clear()
+
+    scr = _ClearScr([menu.curses.KEY_UP, menu.curses.KEY_DOWN, "\r"], h=12, w=80)
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
+    monkeypatch.setattr(menu.curses, "wrapper", lambda boot: boot(scr))
+    items = [f"Item {i:02d}" for i in range(20)]
+    got = menu._tui_select("Pick", [("First Section", items)])
+    assert got == (0, 0)
+    assert any("First Section" in t for _y, _x, t in scr.drawn)
+
+    # Scrolling down one row past the header (first_row == 1) and back up to
+    # item 0 must also restore the header.
+    keys = [menu.curses.KEY_DOWN] * 6 + [menu.curses.KEY_UP] * 6 + ["\r"]
+    scr2 = _ClearScr(keys, h=12, w=80)
+    monkeypatch.setattr(menu.curses, "wrapper", lambda boot: boot(scr2))
+    assert menu._tui_select("Pick", [("First Section", items)]) == (0, 0)
+    assert any("First Section" in t for _y, _x, t in scr2.drawn)
+
+    # Very short terminal (shown == 1): selected item stays visible.
+    scr3 = _ClearScr([menu.curses.KEY_UP, menu.curses.KEY_DOWN, "\r"], h=4, w=80)
+    monkeypatch.setattr(menu.curses, "wrapper", lambda boot: boot(scr3))
+    assert menu._tui_select("Pick", [("First Section", items)]) == (0, 0)
+    assert any("Item 00" in t for _y, _x, t in scr3.drawn)
+
+
+def test_package_all_exports_public_surface_and_hides_internals():
+    # #40: PEP 561 typed re-exports require __all__ and star-import must not
+    # leak stdlib warnings or internal submodules.
+    assert hasattr(vir_tui, "__all__")
+    exported = set(vir_tui.__all__)
+    assert "warnings" not in exported
+    assert "core" not in exported
+    assert "menu" not in exported
+    assert "_Cancelled" not in exported
+    for name in vir_tui.__all__:
+        assert hasattr(vir_tui, name)
+
+    ns: dict[str, object] = {}
+    exec("from vir_tui import *", ns)
+    assert set(ns) - {"__builtins__"} == exported
+    assert "warnings" not in ns
+
+    with pytest.warns(DeprecationWarning):
+        assert vir_tui._Cancelled is vir_tui.CancelledError
+
+
+def test_tui_select_fallback_omits_invalid_range_when_no_numbered_items(
+    monkeypatch, capsys
+):
+    # #41: when every item has a letter key (max_n == 0), the prompt must not
+    # display 'Select [1-0/q]: '.
+    seen: list[str] = []
+    monkeypatch.setattr(menu, "_USE_CURSES", False)
+    monkeypatch.setattr("builtins.input", lambda p: (seen.append(p), "q")[1])
+
+    menu.tui_select(
+        "Actions",
+        [("Tools", ["Inspect", "Quit"])],
+        letter_keys={"Inspect": ("i", "self"), "Quit": ("q", None)},
+    )
+    assert seen and "1-0" not in seen[-1]
+
+    # Empty menu with no letter keys: prompt [q].
+    menu.tui_select("Empty", [("Tools", [])])
+    assert "1-0" not in seen[-1] and "[q]" in seen[-1]
+
+    # Normal numbered menu keeps Select [1-N/q]: .
+    menu.tui_select("Normal", [("Tools", ["One", "Two"])])
+    assert seen[-1] == "  Select [1-2/q]: "
+    capsys.readouterr()
+
+
+def test_run_with_capture_preserves_line_one_indentation_and_pauses_on_whitespace(
+    monkeypatch,
+):
+    # #42: leading horizontal indentation on line 1 must survive capture,
+    # while whitespace-only output still routes to _pause().
+    pages: list[str] = []
+    pauses: list[bool] = []
+    monkeypatch.setattr(menu, "tui_page", lambda title, content: pages.append(content))
+    monkeypatch.setattr(menu, "_pause", lambda: pauses.append(True))
+
+    menu.run_with_capture("Tree", lambda: print("  Parent\n    Child 1\n    Child 2"))
+    assert pages == ["  Parent\n    Child 1\n    Child 2"]
+    assert pauses == []
+
+    pages.clear()
+    menu.run_with_capture("Blank", lambda: print("   \n  \t \n"))
+    assert pages == []
+    assert pauses == [True]
+
+
+def test_pause_and_flash_redraw_on_key_resize(monkeypatch):
+    # #43: KEY_RESIZE must redraw both _tui_pause() and flash() at the new
+    # geometry instead of staying stale or dismissing flash unread.
+    sizes = [(24, 80), (12, 30)]
+
+    class _ResizeScr(_FakeScr):
+        def __init__(self, keys):
+            super().__init__(keys)
+            self.size_calls = 0
+
+        def getmaxyx(self):
+            idx = min(self.size_calls, len(sizes) - 1)
+            self.size_calls += 1
+            return sizes[idx]
+
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+
+    scr_pause = _ResizeScr([menu.curses.KEY_RESIZE, "\r"])
+    monkeypatch.setattr(menu.curses, "wrapper", lambda boot: boot(scr_pause))
+    menu._tui_pause()
+    assert scr_pause.size_calls == 2
+
+    scr_flash = _ResizeScr([menu.curses.KEY_RESIZE, " "])
+    monkeypatch.setattr(menu.curses, "wrapper", lambda boot: boot(scr_flash))
+    menu.flash("Resized notice")
+    assert scr_flash.size_calls == 2
+    assert list(scr_flash.keys) == []  # consumed the real key after resize
+
+
+def test_hacker_print_header_aligns_cjk_and_long_titles(monkeypatch):
+    # #44: hacker print_header must align top rail, middle line, and bottom
+    # rail by display cells for short ASCII, long ASCII, and CJK titles.
+    writes: list[str] = []
+
+    class _TtyOut:
+        def isatty(self):
+            return True
+
+        def write(self, s):
+            writes.append(s)
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(core.sys, "stdout", _TtyOut())
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    core._set_cli_theme("hacker")
+
+    for title in ("SYS", "A" * 60, "日本語の非常に長いヘッダータイトル"):
+        writes.clear()
+        core.print_header(title)
+        # Strip ANSI escapes before measuring display width.
+        import re
+
+        plain_lines = [
+            plain
+            for ln in "".join(writes).splitlines()
+            if (plain := re.sub(r"\x1b\[[0-9;]*m", "", ln)).strip()
+        ]
+        assert len(plain_lines) == 3
+        widths = [menu._cell_width(ln) for ln in plain_lines]
+        assert len(set(widths)) == 1, f"misaligned rails for {title!r}: {widths}"
+        if title == "SYS":
+            assert widths[0] == 60
+
+
+def test_print_summary_does_not_highlight_booleans(monkeypatch):
+    # #44: bool subclasses int, so True must stay unstyled in both themes.
+    writes: list[str] = []
+
+    class _TtyOut:
+        def isatty(self):
+            return True
+
+        def write(self, s):
+            writes.append(s)
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(core.sys, "stdout", _TtyOut())
+    monkeypatch.setattr(menu, "_SCREEN", None)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+
+    for theme, color_code in (("default", core.GREEN), ("hacker", core.GREEN_BRIGHT)):
+        writes.clear()
+        core._set_cli_theme(theme)
+        core.print_summary({"ok": True, "done": 3})
+        joined = "".join(writes)
+        assert "ok: True\n" in joined
+        assert f"done: {core.color('3', color_code)}" in joined
+
+
+def test_progressbox_draw_curses_normal_narrow_clamped_and_themed(monkeypatch):
+    # #45: direct unit coverage of ProgressBox._draw_curses across normal
+    # width, narrow 18-column pane, over-budget clamping, and custom glyphs.
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
+    scr = _FakeScr((), h=24, w=80)
+    monkeypatch.setattr(menu, "_SCREEN", scr)
+    menu.configure_theme(glyphs={"block": "#", "block_light": "."})
+
+    bar = menu.ProgressBox(5, "Indexing")
+    bar.current = 8  # over-budget: must clamp to 100%
+    scr.drawn.clear()
+    bar.draw()
+    joined = "".join(t for _y, _x, t in scr.drawn)
+    assert "Indexing" in joined
+    assert "100%" in joined
+    assert "8/5" in joined
+    assert "#" in joined and "." not in joined
+
+    # Narrow 18-column pane: every drawn write stays inside the pane width.
+    narrow = _FakeScr((), h=24, w=18)
+    monkeypatch.setattr(menu, "_SCREEN", narrow)
+    bar.current = 2
+    bar.draw()
+    assert narrow.drawn
+    for _y, x, t in narrow.drawn:
+        assert x + menu._cell_width(t) <= 18
+
+
+def test_prompt_int_parses_and_reasks(monkeypatch):
+    # #45: direct coverage of prompt_int.
+    answers = iter(["nope", "42"])
+    seen: list[str] = []
+    monkeypatch.setattr(
+        menu, "ask", lambda label, default: (seen.append(label), next(answers))[1]
+    )
+    assert menu.prompt_int("Count", 10) == 42
+    assert len(seen) == 2 and "not a number" in seen[1]
+
+
+def test_prompt_out_expands_tilde_keeps_relative_and_uses_default(monkeypatch):
+    # #45: direct coverage of prompt_out.
+    monkeypatch.setattr(menu, "ask", lambda label, default: "~/report.txt")
+    assert menu.prompt_out("Out", "out.txt") == os.path.expanduser("~/report.txt")
+
+    monkeypatch.setattr(menu, "ask", lambda label, default: "rel/out.txt")
+    assert menu.prompt_out("Out", "out.txt") == "rel/out.txt"
+
+    monkeypatch.setattr(menu, "ask", lambda label, default: "")
+    assert menu.prompt_out("Out", "default.txt") == "default.txt"
+
+
+def test_notify_routes_by_mode(monkeypatch, capsys):
+    # #45: notify routes to tui_page in curses mode and prints in text mode.
+    paged: list[tuple[str, str]] = []
+    monkeypatch.setattr(menu, "tui_page", lambda t, m: paged.append((t, m)))
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    menu.notify("heads up")
+    assert paged == [("Notice", "heads up")]
+
+    monkeypatch.setattr(menu, "_USE_CURSES", False)
+    menu.notify("plain notice")
+    assert "plain notice" in capsys.readouterr().out
+
+
+def test_safe_addstr_forwards_and_swallows_curses_error():
+    # #45: public safe_addstr forwards normal writes and swallows curses.error.
+    writes: list[tuple[int, int, str, int]] = []
+
+    class _Good:
+        def addstr(self, y, x, text, attr):
+            writes.append((y, x, text, attr))
+
+    class _Bad:
+        def addstr(self, y, x, text, attr):
+            raise menu.curses.error("oob")
+
+    vir_tui.safe_addstr(_Good(), 1, 2, "hi", 7)
+    assert writes == [(1, 2, "hi", 7)]
+    vir_tui.safe_addstr(_Bad(), 99, 99, "hi", 0)  # must not raise
+
+
+def test_single_line_widgets_collapse_control_whitespace(
+    monkeypatch, one_shot_screen, capsys
+):
+    # #47: embedded newlines/tabs/carriage returns in dynamic host labels must
+    # not break single-line box frames, while ordinary internal spaces remain.
+    menu.box_menu(
+        "Bad\nTitle",
+        [("Sec\tHdr", ["Line1\nLine2", "Keep  spaces"])],
+    )
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    widths = {menu._cell_width(ln) for ln in lines}
+    assert len(widths) == 1
+    joined = "\n".join(lines)
+    assert "Line1 Line2" in joined
+    assert "Keep  spaces" in joined
+
+    one_shot_screen.keys = iter(["\r"])
+    menu._tui_select("T\n1", [("H\r\n2", ["Item\tA", "Item\nB"])])
+    for _y, _x, t in one_shot_screen.drawn:
+        assert "\n" not in t and "\r" not in t and "\t" not in t
+
+
+def test_env_theme_glyphs_resolve_lazily_without_mutating_state(monkeypatch, capsys):
+    # #52: setting and unsetting VIR_TUI_THEME updates _glyph() and box_menu()
+    # dynamically without mutating _GLYPHS, and _builtin_pairs() uses cyan=6
+    # when curses is absent.
+    monkeypatch.setenv("VIR_TUI_THEME", "hacker")
+    assert menu._glyph("tl") == "┏"
+    assert menu._GLYPHS == {}
+    menu.box_menu("Env", [("S", ["A"])])
+    assert "┏" in capsys.readouterr().out
+
+    monkeypatch.delenv("VIR_TUI_THEME", raising=False)
+    assert menu._glyph("tl") == "╔"
+    assert menu._GLYPHS == {}
+    menu.box_menu("Env", [("S", ["A"])])
+    assert "╔" in capsys.readouterr().out
+
+    # Verify curses-less COLOR_CYAN literal is 6 (not 3).
+    monkeypatch.setattr(menu, "HAVE_CURSES", False)
+    monkeypatch.setattr(menu, "_BUILTIN_PAIRS", {})
+    assert menu._builtin_pairs()["frame"] == (6, -1)
