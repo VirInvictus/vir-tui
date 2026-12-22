@@ -653,8 +653,11 @@ def test_no_color_empty_string_keeps_color(monkeypatch):
 
 
 def test_sentinel_constants_keep_their_contract_values():
-    assert menu.FALLBACK == "fallback"
     assert menu.INVALID == "invalid"
+    with pytest.warns(DeprecationWarning):
+        assert vir_tui.FALLBACK == "fallback"
+    with pytest.warns(DeprecationWarning):
+        assert menu.FALLBACK == "fallback"
 
 
 def test_fallback_input_returns_the_invalid_sentinel(monkeypatch):
@@ -1435,9 +1438,9 @@ def test_configure_theme_rejects_wide_frame_glyphs():
 def test_tui_select_never_returns_fallback(monkeypatch):
     # Documented contract: tui_select() handles a mid-menu curses death
     # inline by running the text fallback, so hosts branching on FALLBACK
-    # were writing dead code; pin that (#9).
+    # were writing dead code; pin that (#9, #55).
     monkeypatch.setattr(menu, "_USE_CURSES", True)
-    monkeypatch.setattr(menu, "_tui_select", lambda *a, **k: menu.FALLBACK)
+    monkeypatch.setattr(menu, "_tui_select", lambda *a, **k: menu._FALLBACK)
     monkeypatch.setattr("builtins.input", lambda prompt: "1")
     got = menu.tui_select("T", [("S", ["Only"])])
     assert got == (0, 0)
@@ -2605,3 +2608,153 @@ def test_env_theme_glyphs_resolve_lazily_without_mutating_state(monkeypatch, cap
     monkeypatch.setattr(menu, "HAVE_CURSES", False)
     monkeypatch.setattr(menu, "_BUILTIN_PAIRS", {})
     assert menu._builtin_pairs()["frame"] == (6, -1)
+
+
+# --- Batch 2 (2.8.0: #46, #50, #51, #55) -------------------------------------
+
+
+def test_pager_highlights_active_match_and_ordinal_in_final_viewport(monkeypatch):
+    # #46: pressing n/N across two matches inside a clamped final viewport must
+    # visibly advance the bold active-match highlight and the k/M match ordinal.
+    frames: list[list[tuple[int, int, str, int]]] = []
+    current: list[tuple[int, int, str, int]] = []
+
+    class _FrameScr(_FakeScr):
+        def erase(self):
+            current.clear()
+
+        def addstr(self, y, x, text, attr=0):
+            current.append((y, x, text, attr))
+
+        def refresh(self):
+            frames.append(list(current))
+
+    lines = [f"filler {i}" for i in range(30)]
+    lines[22] = "hit alpha"
+    lines[27] = "hit beta"
+    scr = _FrameScr(["/", "n", "N", "q"], h=24, w=80)
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
+    monkeypatch.setattr(menu.curses, "wrapper", lambda boot: boot(scr))
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: "hit")
+
+    menu.tui_page("Report", "\n".join(lines))
+    # frames: [0] initial, [1] after "/" (match 1/2), [2] after "n" (match 2/2),
+    # [3] after "N" (back to match 1/2).
+    assert len(frames) >= 4
+
+    def _active_rows(frame):
+        return [
+            y
+            for y, _x, t, attr in frame
+            if t == "hit"
+            and (attr & menu.curses.A_REVERSE)
+            and (attr & menu.curses.A_BOLD)
+        ]
+
+    def _hint(frame):
+        return next(t for y, _x, t, _a in frame if y == 23)
+
+    assert "1/2 matches" in _hint(frames[1])
+    assert "2/2 matches" in _hint(frames[2])
+    assert "1/2 matches" in _hint(frames[3])
+    assert _active_rows(frames[1]) != _active_rows(frames[2])
+    assert _active_rows(frames[1]) == _active_rows(frames[3])
+
+
+def test_tui_select_page_home_end_and_default_selection(monkeypatch, one_shot_screen):
+    # #50: PageUp/PageDown/Home/End jump cleanly across tall menus without
+    # wrapping or crashing on empty filtered views, and default=(si, ii)
+    # initializes the cursor to that item (falling back to 0 when invalid).
+    items_a = [f"Alpha {i:02d}" for i in range(15)]
+    items_b = [f"Beta {i:02d}" for i in range(15)]
+    sections = [("Section A", items_a), ("Section B", items_b)]
+
+    # End jumps to last item; Home jumps back to first.
+    one_shot_screen.keys = iter([menu.curses.KEY_END, "\r"])
+    assert menu._tui_select("Pick", sections) == (1, 14)
+
+    one_shot_screen.keys = iter([menu.curses.KEY_END, menu.curses.KEY_HOME, "\r"])
+    assert menu._tui_select("Pick", sections) == (0, 0)
+
+    # PageDown steps forward by viewport height (clamped), PageUp steps back.
+    one_shot_screen.h = 12  # shown = 6
+    one_shot_screen.keys = iter([menu.curses.KEY_NPAGE, "\r"])
+    assert menu._tui_select("Pick", sections) == (0, 6)
+
+    one_shot_screen.keys = iter(
+        [menu.curses.KEY_NPAGE, menu.curses.KEY_NPAGE, menu.curses.KEY_PPAGE, "\r"]
+    )
+    assert menu._tui_select("Pick", sections) == (0, 6)
+
+    # Empty filtered view: page/home/end must not crash.
+    one_shot_screen.keys = iter(
+        [
+            "z",
+            "z",
+            "z",
+            menu.curses.KEY_NPAGE,
+            menu.curses.KEY_PPAGE,
+            menu.curses.KEY_HOME,
+            menu.curses.KEY_END,
+            "q",
+            "\x1b",
+            "\x1b",
+        ]
+    )
+    assert menu._tui_select("Pick", sections) is None
+
+    # Optional default=(si, ii) positions cursor at the chosen item.
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    one_shot_screen.keys = iter(["\r"])
+    assert menu.tui_select("Pick", sections, default=(1, 5)) == (1, 5)
+
+    # Out-of-range default safely falls back to item 0.
+    one_shot_screen.keys = iter(["\r"])
+    assert menu.tui_select("Pick", sections, default=(99, 99)) == (0, 0)
+
+
+def test_ascii_fallback_on_non_utf8_locale():
+    # #51: strict ASCII stdout must not crash box_menu, formatters, or
+    # print_header with UnicodeEncodeError, while UTF-8 remains unchanged.
+    env = _child_env()
+    env["LC_ALL"] = "C"
+    env["PYTHONCOERCECLOCALE"] = "0"
+    env["PYTHONUTF8"] = "0"
+    env["PYTHONIOENCODING"] = "ascii"
+    code = (
+        "import vir_tui\n"
+        "vir_tui.box_menu('Menu', [('Sec', ['A', 'B'])])\n"
+        "print(vir_tui.info('hi'))\n"
+        "print(vir_tui.success('ok'))\n"
+        "print(vir_tui.warn('careful'))\n"
+        "print(vir_tui.error('bad'))\n"
+        "vir_tui.configure_theme(preset='hacker')\n"
+        "vir_tui.box_menu('Hacker', [('Sec', ['X'])])\n"
+        "vir_tui.print_header('SYS')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "+---" in proc.stdout
+    assert "[i] hi" in proc.stdout
+    assert "[OK] ok" in proc.stdout
+    assert "[!] careful" in proc.stdout
+    assert "[ERR] bad" in proc.stdout
+
+
+def test_dead_out_note_removed_and_fallback_deprecated():
+    # #55: menu._out_note is gone; FALLBACK is excluded from __all__ and
+    # emits DeprecationWarning while still returning "fallback" until 3.0.
+    assert not hasattr(menu, "_out_note")
+    assert "FALLBACK" not in vir_tui.__all__
+    with pytest.warns(DeprecationWarning):
+        assert vir_tui.FALLBACK == "fallback"
+    with pytest.warns(DeprecationWarning):
+        assert menu.FALLBACK == "fallback"

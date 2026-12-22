@@ -130,6 +130,22 @@ def _active_theme() -> str:
     return name if name == "hacker" else "default"
 
 
+def _supports_unicode() -> bool:
+    """Whether sys.stdout can encode default Unicode box glyphs and status
+    prefixes without raising UnicodeEncodeError (#51). Streams without an
+    encoding attribute (StringIO, test doubles, closed stdout) default to
+    True so UTF-8 terminals and existing in-memory callers stay identical."""
+    out = sys.stdout
+    enc = getattr(out, "encoding", None) if out is not None else None
+    if not enc:
+        return True
+    try:
+        "╔═║►█░ℹ✓⚠✗".encode(enc)
+        return True
+    except LookupError, UnicodeEncodeError:
+        return False
+
+
 def _use_color() -> bool:
     # NO_COLOR per no-color.org: any non-empty value disables color, an
     # empty NO_COLOR="" does not (#3). A closed stdout (a closed fd 1 makes
@@ -153,25 +169,29 @@ def color(text: str, code: str) -> str:
 def info(msg: str) -> str:
     if _active_theme() == "hacker":
         return color(f"[>>] {msg}", GREEN_BRIGHT)
-    return color(f"ℹ {msg}", CYAN)
+    prefix = "ℹ" if _supports_unicode() else "[i]"
+    return color(f"{prefix} {msg}", CYAN)
 
 
 def success(msg: str) -> str:
     if _active_theme() == "hacker":
         return color(f"[OK] {msg}", BOLD + GREEN_BRIGHT)
-    return color(f"✓ {msg}", GREEN)
+    prefix = "✓" if _supports_unicode() else "[OK]"
+    return color(f"{prefix} {msg}", GREEN)
 
 
 def warn(msg: str) -> str:
     if _active_theme() == "hacker":
         return color(f"[!!] {msg}", BOLD + YELLOW_BRIGHT)
-    return color(f"⚠ {msg}", YELLOW)
+    prefix = "⚠" if _supports_unicode() else "[!]"
+    return color(f"{prefix} {msg}", YELLOW)
 
 
 def error(msg: str) -> str:
     if _active_theme() == "hacker":
         return color(f"[ERR] {msg}", BOLD + RED_BRIGHT)
-    return color(f"✗ {msg}", RED)
+    prefix = "✗" if _supports_unicode() else "[ERR]"
+    return color(f"{prefix} {msg}", RED)
 
 
 def dry_run(msg: str) -> str:
@@ -184,7 +204,8 @@ def print_header(title: str) -> None:
     if _active_theme() == "hacker":
         # A dim-green scanline frame around a bright-green readout label;
         # measured in display cells so CJK and long titles keep the top
-        # rail, centered title, and bottom rail aligned (#44).
+        # rail, centered title, and bottom rail aligned (#44). Degrades to
+        # ASCII frame characters when stdout cannot encode box glyphs (#51).
         inner = f"[ {title} ]"
         inner_cells = _cell_width(inner)
         fill = max(2, 60 - inner_cells - 2)
@@ -194,9 +215,13 @@ def print_header(title: str) -> None:
         pad = max(0, width - _cell_width(title))
         t_left = pad // 2
         t_right = pad - t_left
-        tqdm.write(color(f"\n╔{'═' * left}{inner}{'═' * right}╗", GREEN_DIM))
+        if _supports_unicode():
+            tl, tr, bl, br, hl = "╔", "╗", "╚", "╝", "═"
+        else:
+            tl, tr, bl, br, hl = "+", "+", "+", "+", "="
+        tqdm.write(color(f"\n{tl}{hl * left}{inner}{hl * right}{tr}", GREEN_DIM))
         tqdm.write(color(f"{' ' * t_left}{title}{' ' * t_right}", BOLD + GREEN_BRIGHT))
-        tqdm.write(color(f"╚{'═' * (width - 2)}╝", GREEN_DIM))
+        tqdm.write(color(f"{bl}{hl * (width - 2)}{br}", GREEN_DIM))
         return
     tqdm.write(color(f"\n{'=' * 60}", BOLD))
     tqdm.write(color(f"{title}", BOLD + CYAN))

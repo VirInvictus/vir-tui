@@ -9,6 +9,7 @@ routes through _with_screen(), which draws into the persistent session
 screen or boots a one-shot curses wrapper; every curses surface degrades to
 plain text when curses or a TTY is missing. Stdlib only."""
 
+import bisect
 import io
 import math
 import os
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import time
 import traceback
+import warnings
 from contextlib import contextmanager
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Self, TypedDict
@@ -294,11 +296,6 @@ def out_note(path: str | None) -> str:
     """Results-pager footer saying where a report landed, so 'where did my
     report go' answers itself."""
     return f"Report written to {os.path.abspath(path)}" if path else ""
-
-
-# Internal callers and tests keep the historical private name (the direct-
-# alias pattern safe_addstr and pause use).
-_out_note = out_note
 
 
 def prompt_int(label: str, default: int) -> int:
@@ -584,6 +581,22 @@ _GLYPH_DEFAULTS = {
     "block": "█",
     "block_light": "░",
 }
+_ASCII_GLYPHS = {
+    "tl": "+",
+    "tr": "+",
+    "bl": "+",
+    "br": "+",
+    "join_l": "+",
+    "join_r": "+",
+    "soft_l": "+",
+    "soft_r": "+",
+    "hline": "-",
+    "hline_light": "-",
+    "vline": "|",
+    "pointer": ">",
+    "block": "#",
+    "block_light": ".",
+}
 _GLYPHS: dict[str, str] = {}
 
 
@@ -720,8 +733,9 @@ def configure_theme(
         base = _THEME_PRESETS[preset]
         _PAIR_OVERRIDES.clear()
         _PAIR_OVERRIDES.update(base["color_pairs"])
+        # Preset glyphs resolve lazily in _glyph() so ASCII-only locales still
+        # degrade safely unless the caller passed explicit glyph overrides (#51).
         _GLYPHS.clear()
-        _GLYPHS.update(base["glyphs"])
     _PAIR_OVERRIDES.update(pairs)
     _GLYPHS.update(glyph_overrides)
     # The CLI styling follows an explicit preset. A call without one is a
@@ -736,9 +750,12 @@ def configure_theme(
 def _glyph(name: str) -> str:
     """Resolve one glyph lazily through the same three layers _init_tui_colors
     uses: explicit configure_theme overrides, active preset (explicit preset
-    or VIR_TUI_THEME), then built-in defaults (#52)."""
+    or VIR_TUI_THEME), then built-in defaults (#52). Degrades to ASCII when
+    stdout cannot encode Unicode box glyphs (#51)."""
     if name in _GLYPHS:
         return _GLYPHS[name]
+    if not core._supports_unicode():
+        return _ASCII_GLYPHS[name]
     theme = _EXPLICIT_PRESET or _env_theme()
     preset = _THEME_PRESETS.get(theme)
     if preset is not None and name in preset["glyphs"]:
@@ -1183,6 +1200,7 @@ def _tui_select(
     title: str,
     sections: list[tuple[str, list[str]]],
     hints: str = _SELECT_HINTS,
+    default: tuple[int, int] | None = None,
 ) -> tuple[int, int] | str | None:
     """Full-screen arrow-key menu using curses.
 
@@ -1190,7 +1208,8 @@ def _tui_select(
     filter that narrows the view incrementally (Esc clears it, then Esc
     quits; Enter still selects from the narrowed view). With mouse support,
     a click moves the selection, a double-click selects, and the wheel
-    scrolls."""
+    scrolls. ``PageUp``/``PageDown``/``Home``/``End`` jump across tall menus,
+    and optional ``default=(si, ii)`` positions the initial cursor (#50)."""
     BOX_W = _TUI_BOX_W
 
     flat: list[tuple[int, int, str]] = []
@@ -1220,13 +1239,17 @@ def _tui_select(
         return plan
 
     def _draw(
-        stdscr, cur: int, visible, query: str, first_row: int, plan
-    ) -> tuple[dict[int, int], int]:
+        stdscr: _CursesWindow,
+        cur: int,
+        visible: list[tuple[int, int, str]],
+        query: str,
+        first_row: int,
+        plan: list[tuple[str, Any]],
+    ) -> tuple[dict[int, int], int, int]:
         """Draw the (possibly narrowed, possibly windowed) menu; returns
-        {screen row: visible index} for mouse hit-testing plus the first
-        rendered plan row, so the caller keeps the viewport anchored
-        between keypresses. A menu taller than the terminal scrolls in a
-        window that follows the selection."""
+        {screen row: visible index} for mouse hit-testing, the first rendered
+        plan row, and the visible viewport height ``shown`` so the caller keeps
+        the viewport anchored and steps PageUp/PageDown cleanly (#50)."""
         row_map: dict[int, int] = {}
         stdscr.erase()
         h, w = stdscr.getmaxyx()
@@ -1363,17 +1386,25 @@ def _tui_select(
         )
 
         stdscr.refresh()
-        return row_map, first_row
+        return row_map, first_row, shown
 
     def _run(stdscr: _CursesWindow) -> tuple[int, int] | None:
         _curs_set(0)
         cur = 0
+        if default is not None:
+            for idx, (si, ii, _label) in enumerate(flat):
+                if (si, ii) == default:
+                    cur = idx
+                    break
         query = ""
         first_row = 0
         visible = _filter_visible(flat, query)
         plan = _build_plan(visible)
         while True:
-            row_map, first_row = _draw(stdscr, cur, visible, query, first_row, plan)
+            row_map, first_row, shown = _draw(
+                stdscr, cur, visible, query, first_row, plan
+            )
+            page = max(1, shown)
             key = stdscr.get_wch()
             if key == curses.KEY_MOUSE:
                 try:
@@ -1418,6 +1449,18 @@ def _tui_select(
             elif key == curses.KEY_DOWN or (key == "j" and not filter_on):
                 if visible:
                     cur = (cur + 1) % len(visible)
+            elif key == curses.KEY_PPAGE:
+                if visible:
+                    cur = max(0, cur - page)
+            elif key == curses.KEY_NPAGE:
+                if visible:
+                    cur = min(len(visible) - 1, cur + page)
+            elif key == curses.KEY_HOME:
+                if visible:
+                    cur = 0
+            elif key == curses.KEY_END:
+                if visible:
+                    cur = len(visible) - 1
             elif key in (curses.KEY_ENTER, 10, 13, "\n", "\r"):
                 if visible:
                     return visible[cur][:2]
@@ -1461,7 +1504,7 @@ def _tui_select(
         # degrade the whole session to the text fallback and hand the menu
         # loop a sentinel it re-enters on, instead of silently exiting 0.
         _degrade_to_text()
-        return FALLBACK
+        return _FALLBACK
 
 
 def _tui_prompt_str(label: str, default: str | None) -> str | None:
@@ -1705,16 +1748,11 @@ def build_fallback(
     return display, mapping, n
 
 
-# The text-fallback sentinels. Contract truth (previously documented the
-# other way around, #9): tui_select() handles a mid-menu curses death
-# itself by running the text fallback inline, so it never returns
-# FALLBACK - a host branch on it is dead code. FALLBACK stays exported
-# with its string value for backwards compatibility (and is what the
-# private one-shot menu hands its caller). INVALID is real: the typed
-# text-menu choice matched nothing and the menu should re-ask. Named
-# constants so hosts stop comparing magic strings; the string values keep
-# working for existing comparisons.
-FALLBACK = "fallback"
+# Text-fallback sentinels. tui_select() handles mid-menu curses failures inline
+# using private _FALLBACK and never returns it; vir_tui.FALLBACK / menu.FALLBACK
+# resolve via __getattr__ with a DeprecationWarning for removal in 3.0 (#55).
+# INVALID is real: the typed text-menu choice matched nothing and re-asks.
+_FALLBACK = "fallback"
 INVALID = "invalid"
 
 
@@ -1724,10 +1762,11 @@ def tui_select(
     hints: str = _SELECT_HINTS,
     aliases: dict[str, tuple[int, int] | None] | None = None,
     letter_keys: dict[str, tuple[str, tuple[int, int] | str | None]] | None = None,
+    default: tuple[int, int] | None = None,
 ) -> tuple[int, int] | str | None:
     if _USE_CURSES:
-        res = _tui_select(title, sections, hints=hints)
-        if res != FALLBACK:
+        res = _tui_select(title, sections, hints=hints, default=default)
+        if res != _FALLBACK:
             return res
     # Fallback
     display, mapping, max_n = build_fallback(sections, aliases, letter_keys)
@@ -1883,7 +1922,11 @@ def tui_page(title: str, content: str) -> None:
         # and a match deep in the final viewport used to be unreachable
         # because `n` restarted the search from that clamped offset (#1).
         # A new search resets the cursor; manual scrolling leaves it alone.
-        match_cur = None
+        match_cur: int | None = None
+        # Matched line indexes (sorted), built once per search so the hints
+        # indicator can report the 1-based active match ordinal in O(log M)
+        # even when top is clamped in the final viewport (#46).
+        matched_lines: list[int] = []
         # Casefolded lines, built lazily on the first search: paging
         # without a search never pays for them, and with one the per-jump
         # casefold disappears (#9).
@@ -1939,8 +1982,17 @@ def tui_page(title: str, content: str) -> None:
                 "↑↓ Scroll  ←→ Pan  / Search  n/N Match  g/G Top/Bottom  q/Esc Close"
             )
             if query:
-                position = f"line {top + 1}/{len(lines)} · {match_count} "
-                position += "match" if match_count == 1 else "matches"
+                match_word = "match" if match_count == 1 else "matches"
+                if match_cur is not None and matched_lines:
+                    ord_idx = bisect.bisect_left(matched_lines, match_cur) + 1
+                    position = (
+                        f"line {top + 1}/{len(lines)} · "
+                        f"{ord_idx}/{match_count} {match_word}"
+                    )
+                else:
+                    position = (
+                        f"line {top + 1}/{len(lines)} · {match_count} {match_word}"
+                    )
                 hints = position + "  " + hints
             # Narrow panes: truncate deterministically before the bottom-right
             # corner cell (h-1, w-1) so hints never overflow or drop on
@@ -2009,6 +2061,12 @@ def tui_page(title: str, content: str) -> None:
                         mstart, mend = span
                         a = _cell_width(ln[:mstart]) - actual_start
                         b = a + _cell_width(ln[mstart:mend])
+                        # Distinguish the active search match line with A_BOLD
+                        # so pressing n/N inside a clamped final viewport gives
+                        # immediate visual feedback (#46).
+                        hl_attr = item_attr | curses.A_REVERSE
+                        if top + i == match_cur:
+                            hl_attr |= curses.A_BOLD
                         _draw_runs(
                             stdscr,
                             i + 1,
@@ -2017,7 +2075,7 @@ def tui_page(title: str, content: str) -> None:
                             a,
                             b,
                             item_attr,
-                            item_attr | curses.A_REVERSE,
+                            hl_attr,
                         )
                     if suffix:
                         _safe_addstr(stdscr, i + 1, suffix_x, suffix, item_attr)
@@ -2053,7 +2111,8 @@ def tui_page(title: str, content: str) -> None:
                     # jump: the content is constant while paging (#9).
                     folded = [ln.casefold() for ln in lines]
                     needle = query.casefold()
-                    match_count = sum(1 for f in folded if needle in f)
+                    matched_lines = [idx for idx, f in enumerate(folded) if needle in f]
+                    match_count = len(matched_lines)
                     hit = _match_lines(lines, query, top, folded=folded)
                     match_cur = hit
                     if hit is not None:
@@ -2062,6 +2121,7 @@ def tui_page(title: str, content: str) -> None:
                     # An explicitly emptied prompt clears the search (#6):
                     # Ctrl-U + Enter used to silently keep the old query.
                     query = ""
+                    matched_lines = []
                     match_count = 0
                     match_cur = None
             elif key == "n" and query and lines:
@@ -2192,3 +2252,15 @@ def reset_terminal() -> None:
         subprocess.run(["stty", "sane"], stdin=sys.stdin, check=False)
     except Exception:
         pass
+
+
+def __getattr__(name: str) -> Any:
+    if name == "FALLBACK":
+        warnings.warn(
+            "vir_tui.menu.FALLBACK is deprecated (tui_select handles curses "
+            "fallback inline and never returns it); it will be removed in 3.0.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return _FALLBACK
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

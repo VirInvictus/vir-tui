@@ -42,6 +42,12 @@ parked below.
   alignment and summary bool guard, control-whitespace flattening, lazy
   `VIR_TUI_THEME` glyph resolution, curses ProgressBox/helper tests, and
   docs/repo cleanup (`project.done` and `uv.lock` removed).
+- **2.8.0 (2026-12-22 issue sweep, batch 2)**: #46 active pager search match
+  highlight and ordinal in the final viewport, #50 `PageUp`/`PageDown`/`Home`/
+  `End` navigation and optional `default=(si, ii)` initial selection on
+  `tui_select`, #51 automatic ASCII glyph and prefix fallback on non-UTF-8
+  stdout, and #55 removal of dead `menu._out_note` plus `DeprecationWarning`
+  on `FALLBACK` for 3.0.
 
 ## Open / parked
 

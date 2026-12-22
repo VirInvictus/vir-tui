@@ -19,7 +19,6 @@ from .menu import (
     CP_ITEM,
     CP_SELECTED,
     CP_TITLE,
-    FALLBACK,
     INVALID,
     ProgressBox,
     available_themes,
@@ -62,7 +61,6 @@ __all__ = [
     "CP_ITEM",
     "CP_SELECTED",
     "CP_TITLE",
-    "FALLBACK",
     "INVALID",
     "CancelledError",
     "ProgressBox",
@@ -110,9 +108,9 @@ __all__ = [
 
 def __getattr__(name: str) -> Any:
     # PEP 562 module hook: fires only for names the imports above do not
-    # define. _Cancelled is the retired private alias of CancelledError; the
-    # 2.0.0 clean-public-API claim is restored with a deprecation cycle
-    # instead of a hard break, and the alias is removed in 3.0.
+    # define. _Cancelled is the retired private alias of CancelledError;
+    # FALLBACK is the permanently unreachable tui_select sentinel (#9, #55).
+    # Both stay resolvable with a DeprecationWarning and are removed in 3.0.
     if name == "_Cancelled":
         warnings.warn(
             "vir_tui._Cancelled is the deprecated private alias of "
@@ -121,4 +119,14 @@ def __getattr__(name: str) -> Any:
             stacklevel=2,
         )
         return CancelledError
+    if name == "FALLBACK":
+        from . import menu
+
+        warnings.warn(
+            "vir_tui.FALLBACK is deprecated (tui_select handles curses "
+            "fallback inline and never returns it); it will be removed in 3.0.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return menu._FALLBACK
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
