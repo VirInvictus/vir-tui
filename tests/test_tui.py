@@ -2319,10 +2319,24 @@ def test_package_all_exports_public_surface_and_hides_internals():
     for name in vir_tui.__all__:
         assert hasattr(vir_tui, name)
 
-    ns: dict[str, object] = {}
-    exec("from vir_tui import *", ns)
-    assert set(ns) - {"__builtins__"} == exported
-    assert "warnings" not in ns
+    # Verify star-import in a fresh interpreter binds exactly __all__.
+    code = (
+        "from vir_tui import *; import json; "
+        "print(json.dumps(sorted(k for k in globals() "
+        "if not k.startswith('__') and k != 'json')))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=_child_env(),
+        timeout=20,
+        check=True,
+    )
+    import json
+
+    assert set(json.loads(proc.stdout)) == exported
+    assert "warnings" not in json.loads(proc.stdout)
 
     with pytest.warns(DeprecationWarning):
         assert vir_tui._Cancelled is vir_tui.CancelledError

@@ -26,10 +26,10 @@ try:
 
     HAVE_CURSES = True
 except ImportError:
+    curses: Any = None
     HAVE_CURSES = False
 
 if TYPE_CHECKING:
-    import curses
     from curses import window as _CursesWindow
 elif HAVE_CURSES:
     # Runtime binding so introspection (inspect.signature,
