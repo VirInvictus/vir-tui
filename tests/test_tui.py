@@ -3073,8 +3073,37 @@ def _boot_queue(monkeypatch, keys, items, h=24, w=80, **kw):
     scr = _FakeScr(keys, h=h, w=w)
     monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
     monkeypatch.setattr(menu.curses, "wrapper", lambda boot: boot(scr))
+    # The one-shot boot's own setup is not under test here: color init and
+    # mouse enable need a real curses environment.
+    monkeypatch.setattr(menu, "_init_tui_colors", lambda: None)
+    monkeypatch.setattr(menu, "_enable_mouse", lambda: None)
     monkeypatch.setattr(menu, "_USE_CURSES", True)
     return scr, review.review_queue("Queue", items, **kw)
+
+
+def test_queue_reuses_the_open_session(monkeypatch):
+    # #61: review_queue used to end in curses.wrapper, whose finally runs
+    # endwin() on the LIVE session and leaves it in cooked mode. Through
+    # _with_screen the queue draws into the open session, never re-enters
+    # the wrapper, and leaves the session's screen active.
+    items = [review.ReviewItem("x", "alpha")]
+    session = _FakeScr(["c"], h=24, w=80)
+    monkeypatch.setattr(menu, "_SCREEN", session)
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
+
+    def no_wrapper(boot):
+        raise AssertionError(
+            "review_queue re-entered curses.wrapper over a live session"
+        )
+
+    monkeypatch.setattr(menu.curses, "wrapper", no_wrapper)
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    res = review.review_queue("Queue", items)
+    assert res is not None
+    assert [r.id for r in res] == ["x"]
+    # The session's screen is still the one review_queue drew into.
+    assert menu._SCREEN is session
+    assert session.drawn
 
 
 def test_queue_decide_and_commit(monkeypatch):

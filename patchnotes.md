@@ -1,3 +1,11 @@
+# 2.10.1 (2026-12-27): Route the decision queue through the session screen
+
+Bug fix (#61): `review_queue` ended in `curses.wrapper`, whose finally block runs `endwin()` on the LIVE session — every other widget routes through `_with_screen()`, which reuses the session's screen. Opening a session, showing a menu, calling the queue, and returning to the menu left the terminal in cooked mode with a wrongly drawn screen until the session was reopened (CalibreQuarry 5.12.0 carried a reopen-after-each-queue workaround for exactly this).
+
+- **Fix:** `review_queue` now runs through `menu._with_screen()`: it draws into the session's persistent screen when one is open (the one-shot wrapper only when no session owns one) and leaves the session active as it found it. No contract change: the returned results, keys, and the text fallback are untouched.
+- **Tests:** suite grew from 165 to 166: the queue runs over a live fake session without re-entering `curses.wrapper`, draws into that session's screen, and leaves it active; the one-shot boot tests stub the color/mouse setup their new `_with_screen` path now runs.
+- **Docs:** spec.md and API.md state the screen lifecycle; hosts carrying the reopen workaround (CalibreQuarry) can drop it on their own cadence.
+
 # 2.10.0 (2026-12-27): Add generic multi-item decision queue component
 Batch 3 of the 2026-12-27 issue sweep (#57): the write-free review surface the acquisition cockpit and repair console work needs. Additive minor: no existing contract changes; the caller owns every mutation and the library only reports decisions. Built on 2.9.0's rich text and 2.8.1's control policy; parked #31 (boxed-prompt editing) is not required.
 

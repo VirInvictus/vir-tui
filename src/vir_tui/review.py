@@ -294,7 +294,7 @@ def _queue_curses(
             if key in (curses.KEY_RESIZE,):
                 continue
 
-    return menu.curses.wrapper(_run)
+    return menu._with_screen(_run)
 
 
 # =====================================
