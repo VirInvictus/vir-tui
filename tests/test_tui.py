@@ -3066,6 +3066,126 @@ def test_print_panel_writes_stdout(capsys):
     assert out.startswith("  ╔") and "k: v" in out and out.endswith("╝\n")
 
 
+# --- 2.11.0 (#60): draw rich text into the session screen -----------------------
+
+
+class _AttrScr(_FakeScr):
+    """The fake screen plus attribute recording; the older ``drawn`` rows
+    keep their shape so existing assertions stay untouched."""
+
+    def __init__(self, keys=(), h=24, w=80):
+        super().__init__(list(keys), h=h, w=w)
+        self.attrs: list[int] = []
+
+    def addstr(self, y, x, text, attr=0):
+        super().addstr(y, x, text, attr)
+        self.attrs.append(attr)
+
+
+def _draw(monkeypatch, scr, doc, y=2, x=3, width=40, **kw):
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
+    return richtext.draw_document(scr, doc, y, x, width, **kw)
+
+
+def test_draw_document_attribute_map_and_offsets(monkeypatch):
+    # #60: bold -> A_BOLD, underline -> A_UNDERLINE, dim and code -> A_DIM;
+    # italic and strike degrade to the bare pair; runs ride the caller's
+    # CP_* pair and x advances by display cells.
+    scr = _AttrScr()
+    doc = richtext.Document(
+        (
+            richtext.Paragraph(
+                (
+                    richtext.Span("big", richtext.Style(bold=True)),
+                    richtext.Span(" under", richtext.Style(underline=True)),
+                    richtext.Span(" soft", richtext.Style(dim=True)),
+                    richtext.Span(" code", richtext.Style(code=True)),
+                    richtext.Span(" it", richtext.Style(italic=True)),
+                    richtext.Span(" gone", richtext.Style(strike=True)),
+                    richtext.Span(" end", richtext.Style()),
+                )
+            ),
+        )
+    )
+    rows = _draw(monkeypatch, scr, doc, pair=menu.CP_HEADER)
+    assert rows == 1
+    pairs = list(zip(scr.drawn, scr.attrs))
+    assert pairs[0] == ((2, 3, "big"), (menu.CP_HEADER << 8) | menu.curses.A_BOLD)
+    assert pairs[2][0] == (2, 7, "under")
+    assert pairs[2][1] == (menu.CP_HEADER << 8) | menu.curses.A_UNDERLINE
+    assert pairs[4][0][2] == "soft"
+    assert pairs[4][1] == (menu.CP_HEADER << 8) | menu.curses.A_DIM
+    assert pairs[6][0][2] == "code"
+    assert pairs[6][1] == (menu.CP_HEADER << 8) | menu.curses.A_DIM
+    assert pairs[8][0][2] == "it"
+    assert pairs[8][1] == menu.CP_HEADER << 8
+    assert pairs[10][0][2] == "gone"
+    assert pairs[10][1] == menu.CP_HEADER << 8
+    # The default pair is CP_ITEM.
+    scr2 = _AttrScr()
+    bold_only = richtext.Document(
+        (richtext.Paragraph((richtext.Span("x", richtext.Style(bold=True)),)),)
+    )
+    _draw(monkeypatch, scr2, bold_only, y=0, x=0, width=10)
+    assert scr2.attrs[0] == (menu.CP_ITEM << 8) | menu.curses.A_BOLD
+
+
+def test_draw_document_matches_render_document_breaks(monkeypatch):
+    # #60: the curses path shares render_document's wrap math, so the same
+    # document at the same width breaks identically; runs join back to the
+    # plain renderer's lines and heading runs carry the bold flag.
+    doc = richtext.Document(
+        (
+            richtext.Heading(2, (richtext.Span("The Long Road Home"),)),
+            richtext.Paragraph(
+                (
+                    richtext.Span("wrapped words travel "),
+                    richtext.Span("across", richtext.Style(bold=True)),
+                    richtext.Span(" lines"),
+                )
+            ),
+            richtext.ListItem("-", 0, (richtext.Span("bullet"),)),
+            richtext.Quote((richtext.Span("quoted"),)),
+        )
+    )
+    scr = _AttrScr()
+    n = _draw(monkeypatch, scr, doc, y=1, x=0, width=12)
+    expected = richtext.render_document(doc, 12, ansi=False)
+    by_row: dict[int, list[tuple[int, str]]] = {}
+    for yy, xx, text in scr.drawn:
+        by_row.setdefault(yy, []).append((xx, text))
+    joined = ["".join(t for _x, t in sorted(by_row.get(1 + i, []))) for i in range(n)]
+    assert joined == expected
+    heading_attrs = [a for (yy, _x, _t), a in zip(scr.drawn, scr.attrs) if yy == 1]
+    assert heading_attrs and all(a & menu.curses.A_BOLD for a in heading_attrs)
+
+
+def test_draw_document_out_of_bounds_safe(monkeypatch):
+    # #60: rows past the screen bottom and runs past the right edge ride
+    # safe_addstr, which swallows curses.error instead of crashing a live
+    # session draw; the row count reflects the document, not the screen.
+    scr = _AttrScr(h=3, w=10)
+
+    def guarded(y, x, text, attr=0):
+        if y >= scr.h or x + menu._cell_width(text) > scr.w:
+            raise menu.curses.error("out of bounds")
+        _AttrScr.addstr(scr, y, x, text, attr)
+
+    monkeypatch.setattr(scr, "addstr", guarded)
+    doc = richtext.Document(
+        (richtext.Paragraph((richtext.Span("w" * 80),), preformatted=True),)
+    )
+    rows = _draw(monkeypatch, scr, doc, y=1, x=0, width=60)
+    assert rows == 2
+    assert scr.drawn == []
+
+
+def test_draw_document_empty_document_draws_nothing(monkeypatch):
+    scr = _AttrScr()
+    assert _draw(monkeypatch, scr, richtext.Document(), width=20) == 0
+    assert scr.drawn == []
+
+
 # --- 2.10.0 (#57): generic multi-item decision queue ----------------------------
 
 

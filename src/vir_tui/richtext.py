@@ -17,14 +17,20 @@ never distort the frame geometry.
 import re
 from collections.abc import Sequence
 from html.parser import HTMLParser
+from typing import TYPE_CHECKING
 
 from .core import _cell_width, _sanitize_controls, _use_color
 from .menu import (
+    CP_ITEM,
     _center_cells,
     _glyph,
     _hfill,
     _single_line,
+    safe_addstr,
 )
+
+if TYPE_CHECKING:
+    from curses import window as _CursesWindow
 
 # =====================================
 # Document model
@@ -564,6 +570,16 @@ def _block_lines(block: Block, width: int) -> list[list[tuple[str, Style]]]:
     )
 
 
+def _document_rows(document: Document, width: int) -> list[list[tuple[str, Style]]]:
+    """Every block to wrapped run-lines at ``width`` cells. The single wrap
+    math behind ``render_document`` and ``draw_document`` (#60): both paths
+    break lines identically for the same width."""
+    rows: list[list[tuple[str, Style]]] = []
+    for block in document.blocks:
+        rows.extend(_block_lines(block, width))
+    return rows
+
+
 def render_document(
     document: Document, width: int = 78, *, ansi: bool | None = None
 ) -> list[str]:
@@ -574,10 +590,55 @@ def render_document(
     list items carry their marker and depth indent, quotes carry ``> ``."""
     if ansi is None:
         ansi = _use_color()
-    lines: list[list[tuple[str, Style]]] = []
-    for block in document.blocks:
-        lines.extend(_block_lines(block, width))
-    return [_emit_ansi(ln) if ansi else "".join(t for t, _s in ln) for ln in lines]
+    rows = _document_rows(document, width)
+    return [_emit_ansi(ln) if ansi else "".join(t for t, _s in ln) for ln in rows]
+
+
+# =====================================
+# Session-screen drawing (#60)
+# =====================================
+
+
+def _run_attr(style: Style, pair: int) -> int:
+    """One run's curses attribute: the caller's ``CP_*`` color pair with
+    the documented flag map (bold to ``A_BOLD``, underline to
+    ``A_UNDERLINE``, dim and code to ``A_DIM``). Italic and strike
+    degrade: no portable curses attribute exists for either."""
+    import curses
+
+    attr = curses.color_pair(pair)
+    if style.bold:
+        attr |= curses.A_BOLD
+    if style.underline:
+        attr |= curses.A_UNDERLINE
+    if style.dim or style.code:
+        attr |= curses.A_DIM
+    return attr
+
+
+def draw_document(
+    stdscr: _CursesWindow,
+    document: Document,
+    y: int,
+    x: int,
+    width: int,
+    *,
+    pair: int = CP_ITEM,
+) -> int:
+    """Draw a Document into the session screen at ``(y, x)`` through the
+    public ``safe_addstr``, sharing ``render_document``'s wrap math so the
+    curses path breaks lines identically to the string renderer at the
+    same width. Styling rides the caller's ``CP_*`` color pair (default
+    ``CP_ITEM``) plus the attribute map in ``_run_attr``; every write is
+    out-of-bounds-safe. Returns the row count so hosts can stack or
+    scroll past the drawn document."""
+    rows = _document_rows(document, width)
+    for i, runs in enumerate(rows):
+        run_x = x
+        for text, style in runs:
+            safe_addstr(stdscr, y + i, run_x, text, _run_attr(style, pair))
+            run_x += _cell_width(text)
+    return len(rows)
 
 
 # =====================================
