@@ -1,3 +1,7 @@
+# 2.13.1 (2026-12-28): Reserve the beside block before the host's text
+
+From the first beside-layout smoke test (2026-12-28): the host printed its card, then called the beside placement -- but at the bottom of the screen the card's own printing had scrolled the grid, so the image anchored ~20 rows above the text (the reserved space showed empty). `reserve_rows(rows)` is the reservation half as a first-class call: it scrolls the blank block into place first and DECSCs the cursor at the block's start; the host prints its text below (no scrolling, the room exists), then `place_image_beside` restores to the mark and places. Suite 182.
+
 # 2.13.0 (2026-12-28): Place an image beside the host's text
 
 The layout half of the #59/#362 cover work, from Brandon's mock-up: the card text in the left columns, the cover floating in the right margin at the same rows.

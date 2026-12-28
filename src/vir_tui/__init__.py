@@ -59,6 +59,7 @@ from .graphics import (
     images_enabled,
     mark_cursor,
     place_image,
+    reserve_rows,
     place_image_block,
     place_image_beside,
 )

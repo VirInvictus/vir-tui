@@ -3502,6 +3502,20 @@ def test_place_image_block_reserves_and_places(monkeypatch, capsys):
         pass
 
 
+def test_reserve_rows_scrolls_and_marks(monkeypatch, capsys):
+    from vir_tui import graphics
+
+    _graphics_enabled(monkeypatch)
+    graphics.reserve_rows(20)
+    stream = capsys.readouterr().out
+    assert stream.startswith("\n" * 20)
+    assert stream.endswith("\x1b7")
+    # Disabled images: balanced no-op.
+    monkeypatch.setenv("VIR_TUI_IMAGES", "0")
+    graphics.reserve_rows(20)
+    assert capsys.readouterr().out == ""
+
+
 def test_mark_and_beside_place_in_the_margin(monkeypatch, capsys):
     # The beside layout: mark before the text prints, restore + CUF +
     # C=1-pinned placement after, so the host's cursor never leaves its

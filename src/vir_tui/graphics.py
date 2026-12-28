@@ -244,6 +244,23 @@ def mark_cursor() -> None:
         pass
 
 
+def reserve_rows(rows: int) -> None:
+    """Scroll ``rows`` blank lines into place and DECSC the cursor at
+    the block's start -- the reservation half of the beside layout: the
+    host then prints its text (which lands below the block without
+    scrolling, because the room was made first), and finishes with
+    ``place_image_beside``. A no-op when images are unavailable, so the
+    reserve/beside pairing stays balanced on every terminal."""
+    if not images_enabled():
+        return
+    try:
+        sys.stdout.write("\n" * rows)
+        sys.stdout.write("\x1b7")  # DECSC: the block's start
+        sys.stdout.flush()
+    except OSError, ValueError:
+        pass
+
+
 def place_image_beside(
     payload: bytes,
     *,
