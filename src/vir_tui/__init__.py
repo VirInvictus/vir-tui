@@ -58,6 +58,7 @@ from .graphics import (
     delete_image,
     images_enabled,
     place_image,
+    place_image_block,
 )
 from .richtext import (
     Document,

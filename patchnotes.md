@@ -1,3 +1,12 @@
+# 2.12.5 (2026-12-28): Transmit AND display: the a=T action key
+
+The root cause of Brandon's live smoke finding ("took up space but didn't show"), surfaced by a four-agent wave (protocol spec, Ghostty/kitty/chafa implementation survey, wire troubleshooting, and live probes): the placement head never sent the protocol's `a` action key, which defaults to transmit-only -- the image was stored but never displayed, exactly matching the symptom.
+
+- **`a=T` on every placement head** (transmit + display, the form every surveyed implementation sends: kitty's icat, chafa, kittytgp, term-image). Continuations stay bare `m=...` per the spec's chunked example.
+- **`place_image_block(payload, columns=..., rows=..., format=..., pixel_size=...)`**: the reserve-scroll-place dance (newlines, DECSC, CUU, placement, DECRC) as a single call, so hosts never touch cursor codes -- the shape CalibreQuarry's book card needs, and the reason raw ANSI literals stay out of host packages.
+- The 2.12.4 comma fix and the s/v pixel keys stand; the survey confirmed PNG placements carry no pixel fields in kitty's own Go emitter, kittytgp, and term-image, and that `q=2` suppresses even errors (so capability detection needs a separate `a=q` probe -- future work if a host ever needs it).
+- **Tests:** suite grew to 181: the block dance (newlines, DECSC/CUU/DECRC, the head with `a=T`), and head assertions updated for the action key.
+
 # 2.12.4 (2026-12-28): Restore the placement head's f= comma
 
 Follow-up to 2.12.3, from Brandon's live smoke: the dimension fix dropped the comma after the protocol's `f=` key, so the PNG head read `f=100c=26` -- one malformed token -- and Ghostty rejected the whole transmission silently under `q=2` (a card with an empty reserved block and no cover). The comma is restored, the RGBA height key corrected to `v` (`h` is the crop height per the protocol), and a byte-exact head assertion plus a no-double-comma regression pin the wire format. Suite 178 to 179.

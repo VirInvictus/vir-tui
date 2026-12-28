@@ -26,6 +26,7 @@ from . import menu
 
 MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
 _CHUNK = 4096  # source bytes per APC chunk (the protocol's line limit)
+_FORMATS = (100, 32)  # 100 carries PNG bytes; 32 carries raw RGBA bytes
 
 _next_id = 0
 
@@ -60,11 +61,101 @@ def images_enabled() -> bool:
     return not menu.tui_active()
 
 
-# The Kitty wire formats place_image can declare. 32 carries raw RGBA
-# bytes; 100 carries PNG bytes. Anything else (JPEG among them) is not a
-# Kitty transport format: converting it is the host adapter's job, not
-# this module's.
-_FORMATS = (32, 100)
+def _pixel_fields(format: int, pixel_size: tuple[int, int] | None) -> str:
+    """The protocol's pixel-dimension control fields for the wire format,
+    or "" when none are sent (PNG). Raises the host-bug errors.
+    pixel_fields carries its own trailing comma when non-empty."""
+    if format == 32:
+        if (
+            not isinstance(pixel_size, tuple)
+            or len(pixel_size) != 2
+            or not all(isinstance(v, int) and v >= 1 for v in pixel_size)
+        ):
+            raise ValueError(
+                "format=32 carries raw RGBA bytes and needs "
+                "pixel_size=(width, height) in pixels"
+            )
+        # The protocol's pixel-dimension keys are s (width) and v (height);
+        # h is the source-rectangle crop height, not a size.
+        return f"s={pixel_size[0]},v={pixel_size[1]},"
+    return ""
+
+
+def _validated(
+    payload: bytes,
+    columns: int,
+    rows: int,
+    format: int,
+    pixel_size: tuple[int, int] | None,
+) -> str:
+    """The shared placement validation: every entry point funnels here so
+    a forged call faces exactly the same refusals. Returns the pixel
+    control fields for ``_transmit``."""
+    if not isinstance(payload, (bytes, bytearray)):
+        raise TypeError(
+            f"payload must be bytes, not {type(payload).__name__} (a host bug)"
+        )
+    payload = bytes(payload)
+    if not payload:
+        raise ValueError("payload is empty")
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise ValueError(
+            f"payload of {len(payload)} bytes exceeds the {MAX_PAYLOAD_BYTES}-byte bound"
+        )
+    if not (isinstance(columns, int) and columns >= 1):
+        raise ValueError("columns must be a positive integer")
+    if not (isinstance(rows, int) and rows >= 1):
+        raise ValueError("rows must be a positive integer")
+    if format not in _FORMATS:
+        raise ValueError(
+            f"format must be one of {_FORMATS} (100 PNG, 32 raw RGBA); "
+            "other encodings need a host-side conversion"
+        )
+    return _pixel_fields(format, pixel_size)
+
+
+def _transmit(
+    payload: bytes,
+    columns: int,
+    rows: int,
+    format: int,
+    pixel_fields: str,
+) -> int | None:
+    """The single wire-format author: every placement entry point funnels
+    here, so the APC shape exists in exactly one place."""
+    global _next_id
+    _next_id += 1
+    image_id = _next_id
+    encoded = base64.b64encode(payload).decode("ascii")
+    chunks = [encoded[i : i + _CHUNK] for i in range(0, len(encoded), _CHUNK)]
+    # q=2 suppresses every terminal response: nothing here reads them,
+    # and an unanswered ACK would land in the shell's input once this
+    # process exits (observed live 2026-12-28: `^[_Gi=1;OK^[\` echoed at
+    # the prompt after every placement). No s/v for PNG: the terminal
+    # decodes the payload's own dimensions, and a wrong s scales the
+    # image to absurdity (observed the same night: the payload's byte
+    # length in `s` blew a 24-column cover up to the full screen).
+    # pixel_fields carries its own trailing comma (empty for PNG); the
+    # comma after f= is load-bearing: an earlier edit dropped it, the
+    # head read `f=100c=26`, and Ghostty rejected the whole transmission
+    # silently under q=2. And a=T is load-bearing too: without it the
+    # action defaults to transmit-only, which stores the image but never
+    # displays it (the live smoke's "took up space but didn't show").
+    head = (
+        f"\x1b_Ga=T,i={image_id},f={format},{pixel_fields}"
+        f"c={columns},r={rows},q=2,m={1 if len(chunks) > 1 else 0};"
+    )
+    pieces = []
+    for index, chunk in enumerate(chunks):
+        more = 1 if index + 1 < len(chunks) else 0
+        pieces.append(f"\x1b_Gm={more};{chunk}\x1b\\")
+    body = head + chunks[0] + "\x1b\\" + "".join(pieces[1:])
+    try:
+        sys.stdout.write(body)
+        sys.stdout.flush()
+    except OSError, ValueError:
+        return None
+    return image_id
 
 
 def place_image(
@@ -91,68 +182,44 @@ def place_image(
     stdout): nothing was written. Raises ``ValueError`` on an
     out-of-bounds payload or dimensions and ``TypeError`` on a
     non-bytes payload -- host bugs, not degrade-to-text states."""
-    if not isinstance(payload, (bytes, bytearray)):
-        raise TypeError(
-            f"payload must be bytes, not {type(payload).__name__} (a host bug)"
-        )
-    payload = bytes(payload)
-    if not payload:
-        raise ValueError("payload is empty")
-    if len(payload) > MAX_PAYLOAD_BYTES:
-        raise ValueError(
-            f"payload of {len(payload)} bytes exceeds the {MAX_PAYLOAD_BYTES}-byte bound"
-        )
-    if not (isinstance(columns, int) and columns >= 1):
-        raise ValueError("columns must be a positive integer")
-    if not (isinstance(rows, int) and rows >= 1):
-        raise ValueError("rows must be a positive integer")
-    if format not in _FORMATS:
-        raise ValueError(
-            f"format must be one of {_FORMATS} (100 PNG, 32 raw RGBA); "
-            "other encodings need a host-side conversion"
-        )
-    pixel_fields = ""
-    if format == 32:
-        if (
-            not isinstance(pixel_size, tuple)
-            or len(pixel_size) != 2
-            or not all(isinstance(v, int) and v >= 1 for v in pixel_size)
-        ):
-            raise ValueError(
-                "format=32 carries raw RGBA bytes and needs "
-                "pixel_size=(width, height) in pixels"
-            )
-        # The protocol's pixel-dimension keys are s (width) and v (height);
-        # h is the source-rectangle crop height, not a size.
-        pixel_fields = f"s={pixel_size[0]},v={pixel_size[1]},"
+    pixel_fields = _validated(payload, columns, rows, format, pixel_size)
     if not images_enabled():
         return None
-    global _next_id
-    _next_id += 1
-    image_id = _next_id
-    encoded = base64.b64encode(payload).decode("ascii")
-    chunks = [encoded[i : i + _CHUNK] for i in range(0, len(encoded), _CHUNK)]
-    # q=2 suppresses every terminal response: nothing here reads them,
-    # and an unanswered ACK would land in the shell's input once this
-    # process exits (observed live 2026-12-28: `^[_Gi=1;OK^[\` echoed at
-    # the prompt after every placement). No s/v for PNG: the terminal
-    # decodes the payload's own dimensions, and a wrong s scales the
-    # image to absurdity.
-    # pixel_fields carries its own trailing comma (empty for PNG); the
-    # comma after f= is load-bearing: an earlier edit dropped it, the
-    # head read `f=100c=26`, and Ghostty rejected the whole transmission
-    # silently under q=2 (live smoke 2026-12-28: a card with no cover).
-    head = (
-        f"\x1b_Gi={image_id},f={format},{pixel_fields}"
-        f"c={columns},r={rows},q=2,m={1 if len(chunks) > 1 else 0};"
-    )
-    pieces = []
-    for index, chunk in enumerate(chunks):
-        more = 1 if index + 1 < len(chunks) else 0
-        pieces.append(f"\x1b_Gm={more};{chunk}\x1b\\")
-    body = head + chunks[0] + "\x1b\\" + "".join(pieces[1:])
+    return _transmit(payload, columns, rows, format, pixel_fields)
+
+
+def place_image_block(
+    payload: bytes,
+    *,
+    columns: int,
+    rows: int,
+    format: int = 100,
+    pixel_size: tuple[int, int] | None = None,
+) -> int | None:
+    """Place an image into a block it reserves ITSELF: rows of newlines
+    scroll the terminal first, a DECSC mark parks the cursor at the
+    block's end, the cursor moves up, the image lands in the block, and
+    DECRC returns the cursor to the block's end -- where the host prints
+    whatever follows (a card, say). The dance exists because graphics
+    anchor to the grid at the cursor: content printed after a plain
+    placement scrolls the image away before it is ever seen (observed
+    live 2026-12-28: a reserved block that stayed empty). Same gates,
+    validation, and returns as ``place_image``."""
+    pixel_fields = _validated(payload, columns, rows, format, pixel_size)
+    if not images_enabled():
+        return None
     try:
-        sys.stdout.write(body)
+        sys.stdout.write("\n" * rows)
+        sys.stdout.write("\x1b7")  # DECSC: the block's end
+        sys.stdout.write(f"\x1b[{rows}A")  # CUU into the block's top
+        sys.stdout.flush()
+    except OSError, ValueError:
+        return None
+    image_id = _transmit(payload, columns, rows, format, pixel_fields)
+    if image_id is None:
+        return None
+    try:
+        sys.stdout.write("\x1b8")  # DECRC: back to the block's end
         sys.stdout.flush()
     except OSError, ValueError:
         return None

@@ -3483,6 +3483,25 @@ def test_place_image_carries_the_declared_format(monkeypatch, capsys):
             raise AssertionError(f"format {bad} must refuse")
 
 
+def test_place_image_block_reserves_and_places(monkeypatch, capsys):
+    # The dance (2026-12-28 live smoke): newlines first, DECSC, CUU, the
+    # placement, DECRC -- the host prints its card at the block's end
+    # without ever touching cursor codes itself.
+    from vir_tui import graphics
+
+    _graphics_enabled(monkeypatch)
+    image_id = graphics.place_image_block(b"PNG!", columns=26, rows=20, format=100)
+    assert image_id >= 1
+    stream = capsys.readouterr().out
+    assert stream.startswith("\n" * 20)
+    assert "\x1b7" in stream and "\x1b[20A" in stream and "\x1b8" in stream
+    assert "a=T," in stream and "f=100,c=26,r=20,q=2" in stream
+    assert ",," not in stream
+
+    def test_placeholder():
+        pass
+
+
 def test_place_image_png_omits_pixel_fields_and_32_requires_them(monkeypatch, capsys):
     # Live smoke 2026-12-28: a payload byte count in the protocol's `s`
     # field (pixel width) blew the cover up to the full screen. PNG
@@ -3493,7 +3512,7 @@ def test_place_image_png_omits_pixel_fields_and_32_requires_them(monkeypatch, ca
     image_id = graphics.place_image(b"\x89PNG-bytes", columns=24, rows=36, format=100)
     assert image_id is not None
     stream = capsys.readouterr().out
-    assert "f=100,c=24,r=36,q=2" in stream
+    assert "a=T," in stream and "f=100,c=24,r=36,q=2" in stream
     assert "s=" not in stream and "h=" not in stream and "v=" not in stream
 
     try:
