@@ -1,3 +1,12 @@
+# 2.11.0 (2026-12-27): Draw rich text into the session screen
+
+Enhancement (#60): the curses draw path for #56's document model, the additive piece bindery's repair console (its #317) needs to render rich detail panes inside a live session instead of printing ANSI to stdout.
+
+- **Feature: `draw_document(stdscr, document, y, x, width, pair=CP_ITEM)`.** Draws a Document into the session screen through the public `safe_addstr`, one `addstr` per styled run with x advancing by display cells. Attributes ride the caller's `CP_*` color pair (theme-aware like every widget) with the documented flag map: bold to `A_BOLD`, underline to `A_UNDERLINE`, dim and code to `A_DIM`; italic and strike degrade (no portable curses attribute exists). Out-of-bounds writes are swallowed; the return value is the row count so hosts can stack or scroll past the drawn document.
+- **Shared wrap math.** The block-to-lines logic moved into `_document_rows`, used by both `render_document` and `draw_document`, so the curses and string paths break lines identically at the same width (a test pins the join-back parity). `render_document`'s contract is unchanged; the refactor is internal.
+- **Tests:** suite grew from 166 to 170: the attribute map and per-run x offsets on a fake screen recording attributes, the render parity join-back across headings, paragraphs, lists, and quotes at a narrow width, out-of-bounds safety (rows past the screen bottom and runs past the right edge raise curses.error into `safe_addstr` and draw nothing), and the empty document.
+- **Docs:** the package root exports `draw_document`; spec.md's architecture bullet and API.md's rich-text section state the draw path.
+
 # 2.10.1 (2026-12-27): Route the decision queue through the session screen
 
 Bug fix (#61): `review_queue` ended in `curses.wrapper`, whose finally block runs `endwin()` on the LIVE session — every other widget routes through `_with_screen()`, which reuses the session's screen. Opening a session, showing a menu, calling the queue, and returning to the menu left the terminal in cooked mode with a wrongly drawn screen until the session was reopened (CalibreQuarry 5.12.0 carried a reopen-after-each-queue workaround for exactly this).
