@@ -1,3 +1,12 @@
+# 2.14.0 (2026-12-28): Unicode-placeholder display: images inside the text flow
+
+The architecture fix for the #59/#362 beside-layout work, after the cursor-anchored approach failed its live smoke (the image anchored at a stale grid row and covered the host's text — graphics draw over text at z>=0, cursor dances fight scrolling, and every fix fought the last one).
+
+- **`transmit_image_placeholders(payload, columns=..., rows=..., format=..., pixel_size=...)`**: transmits with the protocol's `U=1` Unicode-placeholder mode (`a=T`, `q=2`, `c/r`, chunked like every other entry point). Nothing displays at transmit time; the terminal holds the image.
+- **`placeholder_lines(columns, rows, image_id)`**: the placeholder grid — `rows` lines of `columns` U+10EEEE cells, the image id carried in each cell's 24-bit SGR foreground, the row diacritic on each row's first cell. The host appends these lines to its own layout (after padding its text), so the image occupies cells IN the text flow: it scrolls with content, cannot cover text, and needs no cursor dances.
+- The exact grid shape is what kitty's spec, kittytgp, and chafa all emit; the id-in-fg-color is the protocol's display selector.
+- **Tests:** suite grew to 184: the `U=1` transmission shape, the grid's diacritic and id-color, and the balanced no-ops when images are disabled.
+
 # 2.13.1 (2026-12-28): Reserve the beside block before the host's text
 
 From the first beside-layout smoke test (2026-12-28): the host printed its card, then called the beside placement -- but at the bottom of the screen the card's own printing had scrolled the grid, so the image anchored ~20 rows above the text (the reserved space showed empty). `reserve_rows(rows)` is the reservation half as a first-class call: it scrolls the blank block into place first and DECSCs the cursor at the block's start; the host prints its text below (no scrolling, the room exists), then `place_image_beside` restores to the mark and places. Suite 182.

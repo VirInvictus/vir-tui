@@ -314,3 +314,78 @@ def delete_all_images() -> None:
         sys.stdout.flush()
     except OSError, ValueError:
         pass
+
+
+# The Kitty Unicode-placeholder region: U+10EEEE is the placeholder glyph,
+# and the first cell of each row carries one of the row diacritics
+# (U+10EEEE + combining char) so the terminal knows where each row starts.
+_PLACEHOLDER = "\U0010eeee"
+_ROW_DIACRITICS = (
+    "\u0305",
+    "\u0312",
+    "\u0313",
+    "\u0314",
+    "\u0315",
+    "\u0317",
+    "\u0318",
+)
+
+
+def transmit_image_placeholders(
+    payload: bytes,
+    *,
+    columns: int,
+    rows: int,
+    format: int = 100,
+    pixel_size: tuple[int, int] | None = None,
+) -> int | None:
+    """Transmit the image for Unicode-placeholder display (``U=1``) and
+    return the image id that ``placeholder_lines`` renders. The image is
+    transmitted only -- display happens when the host emits the
+    placeholder grid, so the image becomes part of the text flow: it
+    scrolls with content, needs no cursor dances, and cannot cover text
+    (the failure modes that ended the cursor-anchored approach, live
+    smoke 2026-12-28). Same gates, validation, bounds, and quiet head as
+    the other entry points."""
+    pixel_fields = _validated(payload, columns, rows, format, pixel_size)
+    if not images_enabled():
+        return None
+    global _next_id
+    _next_id += 1
+    image_id = _next_id
+    encoded = base64.b64encode(payload).decode("ascii")
+    chunks = [encoded[i : i + _CHUNK] for i in range(0, len(encoded), _CHUNK)]
+    head = (
+        f"\x1b_Ga=T,U=1,i={image_id},f={format},{pixel_fields}"
+        f"c={columns},r={rows},q=2,m={1 if len(chunks) > 1 else 0};"
+    )
+    pieces = []
+    for index, chunk in enumerate(chunks):
+        more = 1 if index + 1 < len(chunks) else 0
+        pieces.append(f"\x1b_Gm={more};{chunk}\x1b\\")
+    body = head + chunks[0] + "\x1b\\" + "".join(pieces[1:])
+    try:
+        sys.stdout.write(body)
+        sys.stdout.flush()
+    except OSError, ValueError:
+        return None
+    return image_id
+
+
+def placeholder_lines(columns: int, rows: int, image_id: int) -> list[str]:
+    """The placeholder grid for an image transmitted with
+    ``transmit_image_placeholders``: ``rows`` lines of ``columns``
+    placeholder cells, the image id carried in each cell's 24-bit SGR
+    foreground color per the protocol. Each line is one terminal row --
+    the host appends it to its own layout line (after padding), so the
+    image occupies cells inside the text flow. Empty list when images
+    are unavailable."""
+    if not images_enabled():
+        return []
+    fg = f"\x1b[38;2;{image_id >> 16 & 255};{image_id >> 8 & 255};{image_id & 255}m"
+    lines: list[str] = []
+    for row in range(rows):
+        first = _PLACEHOLDER + _ROW_DIACRITICS[row % len(_ROW_DIACRITICS)]
+        rest = _PLACEHOLDER * (columns - 1)
+        lines.append(f"{fg}{first}{rest}\x1b[39m")
+    return lines

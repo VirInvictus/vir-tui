@@ -58,10 +58,12 @@ from .graphics import (
     delete_image,
     images_enabled,
     mark_cursor,
+    placeholder_lines,
     place_image,
     reserve_rows,
     place_image_block,
     place_image_beside,
+    transmit_image_placeholders,
 )
 from .richtext import (
     Document,

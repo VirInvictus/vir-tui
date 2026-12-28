@@ -3541,6 +3541,41 @@ def test_mark_and_beside_place_in_the_margin(monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
 
+def test_transmit_placeholders_and_grid(monkeypatch, capsys):
+    # U=1 placeholder mode: the transmission carries U=1 + c/r + q=2 and
+    # no display; the grid lines carry the image id in SGR fg with the
+    # row diacritic on each row's first cell (2026-12-28 beside-layout
+    # rebuild: placeholders flow with text, no cursor dances).
+    from vir_tui import graphics
+
+    _graphics_enabled(monkeypatch)
+    image_id = graphics.transmit_image_placeholders(
+        b"PNG!", columns=26, rows=20, format=100
+    )
+    assert image_id >= 1  # the module-wide id counter, not per-test
+    stream = capsys.readouterr().out
+    assert "a=T," in stream and "U=1," in stream
+    assert "c=26,r=20" in stream
+    assert "C=" not in stream  # no cursor pinning in placeholder mode
+    grid = graphics.placeholder_lines(26, 20, image_id)
+    assert len(grid) == 20
+    assert all(chr(0x10EEEE) in line for line in grid)
+    assert "\x1b[38;2;" in grid[0]  # the id in 24-bit SGR fg
+    # Row diacritics cycle; each row's first cell carries one.
+    assert chr(0x0305) in grid[0]
+
+
+def test_placeholders_disabled_are_balanced_nones(monkeypatch, capsys):
+    from vir_tui import graphics
+
+    monkeypatch.delenv("VIR_TUI_IMAGES", raising=False)
+    monkeypatch.setattr(graphics, "_stdout_is_tty", lambda: True)
+    monkeypatch.setattr(menu, "tui_active", lambda: False)
+    assert graphics.transmit_image_placeholders(b"PNG!", columns=2, rows=2) is None
+    assert graphics.placeholder_lines(2, 2, 1) == []
+    assert capsys.readouterr().out == ""
+
+
 def test_place_image_png_omits_pixel_fields_and_32_requires_them(monkeypatch, capsys):
     # Live smoke 2026-12-28: a payload byte count in the protocol's `s`
     # field (pixel width) blew the cover up to the full screen. PNG
