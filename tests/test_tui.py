@@ -3450,6 +3450,9 @@ def test_place_image_chunks_and_pairs_with_delete(monkeypatch, capsys):
     # bytes are 13336 base64 chars, ceil(13336/4096) = 4 chunks.
     assert stream.count("\x1b_G") == 4
     assert "i=1" in stream and "c=20" in stream and "r=6" in stream
+    # No empty control fields: ",," made Ghostty reject the whole
+    # transmission silently under q=2 (live smoke 2026-12-28).
+    assert ",," not in stream
     # The head control carries q=2 (continuations ride the head's
     # settings): an unread ACK would echo into the shell after the
     # process exits (observed live 2026-12-28).
@@ -3490,8 +3493,8 @@ def test_place_image_png_omits_pixel_fields_and_32_requires_them(monkeypatch, ca
     image_id = graphics.place_image(b"\x89PNG-bytes", columns=24, rows=36, format=100)
     assert image_id is not None
     stream = capsys.readouterr().out
-    assert "f=100" in stream
-    assert "s=" not in stream and "h=" not in stream
+    assert "f=100,c=24,r=36,q=2" in stream
+    assert "s=" not in stream and "h=" not in stream and "v=" not in stream
 
     try:
         graphics.place_image(b"\x00" * 16, columns=2, rows=2, format=32)
@@ -3505,7 +3508,8 @@ def test_place_image_png_omits_pixel_fields_and_32_requires_them(monkeypatch, ca
     )
     assert image_id is not None
     stream = capsys.readouterr().out
-    assert "s=2,h=2," in stream
+    # The height key is v; h is the crop height per the protocol.
+    assert "s=2,v=2," in stream
 
 
 def test_place_image_bounds_are_host_bug_errors():

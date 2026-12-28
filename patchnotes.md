@@ -1,3 +1,7 @@
+# 2.12.4 (2026-12-28): Restore the placement head's f= comma
+
+Follow-up to 2.12.3, from Brandon's live smoke: the dimension fix dropped the comma after the protocol's `f=` key, so the PNG head read `f=100c=26` -- one malformed token -- and Ghostty rejected the whole transmission silently under `q=2` (a card with an empty reserved block and no cover). The comma is restored, the RGBA height key corrected to `v` (`h` is the crop height per the protocol), and a byte-exact head assertion plus a no-double-comma regression pin the wire format. Suite 178 to 179.
+
 # 2.12.3 (2026-12-28): Send pixel dimensions only where the protocol wants them
 
 From Brandon's first full-screen cover render (the live #362 smoke): `place_image` put the payload's BYTE LENGTH into the protocol's `s` field, which is the image's WIDTH IN PIXELS -- Ghostty scaled a 24-column cover to a full-screen giant. PNG placements (`format=100`, now the default) send no pixel fields at all (the terminal decodes the payload's own dimensions); raw RGBA (`format=32`) requires `pixel_size=(width, height)` and refuses without it. Suite 178 to 179.
