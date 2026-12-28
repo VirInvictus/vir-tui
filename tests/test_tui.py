@@ -3450,6 +3450,10 @@ def test_place_image_chunks_and_pairs_with_delete(monkeypatch, capsys):
     # bytes are 13336 base64 chars, ceil(13336/4096) = 4 chunks.
     assert stream.count("\x1b_G") == 4
     assert "i=1" in stream and "c=20" in stream and "r=6" in stream
+    # The head control carries q=2 (continuations ride the head's
+    # settings): an unread ACK would echo into the shell after the
+    # process exits (observed live 2026-12-28).
+    assert "q=2" in stream
     assert "m=1;" in stream and "m=0;" in stream
     graphics.delete_image(image_id)
     tail = capsys.readouterr().out

@@ -107,9 +107,13 @@ def place_image(
     image_id = _next_id
     encoded = base64.b64encode(payload).decode("ascii")
     chunks = [encoded[i : i + _CHUNK] for i in range(0, len(encoded), _CHUNK)]
+    # q=2 suppresses every terminal response: nothing here reads them,
+    # and an unanswered ACK would land in the shell's input once this
+    # process exits (observed live 2026-12-28: `^[_Gi=1;OK^[\` echoed at
+    # the prompt after every placement).
     head = (
         f"\x1b_Gi={image_id},f={format},s={len(payload)},"
-        f"c={columns},r={rows},m={1 if len(chunks) > 1 else 0};"
+        f"c={columns},r={rows},q=2,m={1 if len(chunks) > 1 else 0};"
     )
     pieces = []
     for index, chunk in enumerate(chunks):

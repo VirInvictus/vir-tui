@@ -1,3 +1,7 @@
+# 2.12.2 (2026-12-28): Quiet the graphics placement responses
+
+Follow-up to 2.12.0 (#59), from the first live smoke test: `place_image`'s control head did not set the protocol's `q` flag, so the terminal's ACK (`Gi=1;OK`) landed on the tty after the placing process exited and the shell echoed it as garbage. The head now carries `q=2` (all responses suppressed, matching this module's never-reads-responses design; the continuation chunks ride the head's settings). Suite grew by one assertion.
+
 # 2.12.1 (2026-12-28): Declare the Kitty wire format on placed images
 
 Follow-up to 2.12.0 (#59), found while scoping CalibreQuarry #362's cover rendering: `place_image` hardcoded Kitty's `f=32` (raw RGBA), which no real cover payload matches. The new `format=` parameter carries the wire format honestly -- 32 for raw RGBA bytes, 100 for PNG bytes, anything else refused with the conversion note -- because a JPEG cover cannot travel as either: converting it is the host adapter's job, not this module's. Suite 177 to 178.
