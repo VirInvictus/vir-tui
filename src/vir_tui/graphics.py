@@ -120,6 +120,7 @@ def _transmit(
     rows: int,
     format: int,
     pixel_fields: str,
+    pin: bool = False,
 ) -> int | None:
     """The single wire-format author: every placement entry point funnels
     here, so the APC shape exists in exactly one place."""
@@ -141,8 +142,12 @@ def _transmit(
     # silently under q=2. And a=T is load-bearing too: without it the
     # action defaults to transmit-only, which stores the image but never
     # displays it (the live smoke's "took up space but didn't show").
+    # pin (C=1) keeps the cursor parked: the beside layout restores to a
+    # mark inside the host's text and the cursor must stay there. C=0 is
+    # the default and is omitted, per kitty's own emitter convention.
+    pin_field = "C=1," if pin else ""
     head = (
-        f"\x1b_Ga=T,i={image_id},f={format},{pixel_fields}"
+        f"\x1b_Ga=T,i={image_id},f={format},{pin_field}{pixel_fields}"
         f"c={columns},r={rows},q=2,m={1 if len(chunks) > 1 else 0};"
     )
     pieces = []
@@ -224,6 +229,50 @@ def place_image_block(
     except OSError, ValueError:
         return None
     return image_id
+
+
+def mark_cursor() -> None:
+    """DECSC: park a restore point at the current cursor, for a later
+    ``place_image_beside``. A no-op when images are unavailable, so the
+    mark/beside pairing stays balanced on every terminal."""
+    if not images_enabled():
+        return
+    try:
+        sys.stdout.write("\x1b7")  # DECSC
+        sys.stdout.flush()
+    except OSError, ValueError:
+        pass
+
+
+def place_image_beside(
+    payload: bytes,
+    *,
+    columns: int,
+    rows: int,
+    col_offset: int,
+    format: int = 100,
+    pixel_size: tuple[int, int] | None = None,
+) -> int | None:
+    """Restore to the ``mark_cursor()`` point, move right ``col_offset``
+    cells, and place the image there without moving the cursor (``C=1``)
+    -- the beside-the-card layout: the host prints its text in the left
+    columns, the image floats in the right margin at the same rows. The
+    cursor the host sees never leaves its own text. Same gates,
+    validation, and returns as ``place_image``. Pair it with
+    ``mark_cursor`` called before the text prints; a no-op when images
+    are unavailable."""
+    pixel_fields = _validated(payload, columns, rows, format, pixel_size)
+    if not images_enabled():
+        return None
+    if col_offset < 1:
+        raise ValueError("col_offset must be a positive integer")
+    try:
+        sys.stdout.write("\x1b8")  # DECRC: back to the mark
+        sys.stdout.write(f"\x1b[{col_offset}C")  # CUF into the margin
+        sys.stdout.flush()
+    except OSError, ValueError:
+        return None
+    return _transmit(payload, columns, rows, format, pixel_fields, pin=True)
 
 
 def delete_image(image_id: int) -> None:

@@ -3502,6 +3502,31 @@ def test_place_image_block_reserves_and_places(monkeypatch, capsys):
         pass
 
 
+def test_mark_and_beside_place_in_the_margin(monkeypatch, capsys):
+    # The beside layout: mark before the text prints, restore + CUF +
+    # C=1-pinned placement after, so the host's cursor never leaves its
+    # own text.
+    from vir_tui import graphics
+
+    _graphics_enabled(monkeypatch)
+    graphics.mark_cursor()
+    mark = capsys.readouterr().out
+    assert mark == "\x1b7"
+    image_id = graphics.place_image_beside(
+        b"PNG!", columns=26, rows=20, col_offset=42, format=100
+    )
+    assert image_id >= 1
+    stream = capsys.readouterr().out
+    assert stream.startswith("\x1b8\x1b[42C")
+    assert "a=T," in stream and "C=1," in stream
+    assert "c=26,r=20" in stream
+    # Disabled images: both calls are balanced no-ops.
+    monkeypatch.setenv("VIR_TUI_IMAGES", "0")
+    graphics.mark_cursor()
+    graphics.place_image_beside(b"PNG!", columns=1, rows=1, col_offset=1)
+    assert capsys.readouterr().out == ""
+
+
 def test_place_image_png_omits_pixel_fields_and_32_requires_them(monkeypatch, capsys):
     # Live smoke 2026-12-28: a payload byte count in the protocol's `s`
     # field (pixel width) blew the cover up to the full screen. PNG

@@ -1,3 +1,11 @@
+# 2.13.0 (2026-12-28): Place an image beside the host's text
+
+The layout half of the #59/#362 cover work, from Brandon's mock-up: the card text in the left columns, the cover floating in the right margin at the same rows.
+
+- **`mark_cursor()` / `place_image_beside(payload, columns=..., rows=..., col_offset=..., format=..., pixel_size=...)`**: the paired beside-layout API. The host marks before its text prints, prints its text in the left columns, then calls beside; the sequence is DECRC back to the mark, CUF by `col_offset`, and a `C=1`-pinned placement so the host's cursor never leaves its own text. Both calls are gated and balanced no-ops when images are unavailable.
+- `_transmit` gained the internal `pin` flag (emits `C=1`; the default `C=0` is omitted per kitty's own emitter convention). The wire-format author stays single.
+- **Tests:** suite grew to 182: the mark/beside stream shape (DECSC, DECRC + CUF, `a=T` + `C=1` head, cell sizing) and the balanced no-op pair when images are disabled.
+
 # 2.12.5 (2026-12-28): Transmit AND display: the a=T action key
 
 The root cause of Brandon's live smoke finding ("took up space but didn't show"), surfaced by a four-agent wave (protocol spec, Ghostty/kitty/chafa implementation survey, wire troubleshooting, and live probes): the placement head never sent the protocol's `a` action key, which defaults to transmit-only -- the image was stored but never displayed, exactly matching the symptom.

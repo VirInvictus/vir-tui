@@ -57,8 +57,10 @@ from .graphics import (
     delete_all_images,
     delete_image,
     images_enabled,
+    mark_cursor,
     place_image,
     place_image_block,
+    place_image_beside,
 )
 from .richtext import (
     Document,
