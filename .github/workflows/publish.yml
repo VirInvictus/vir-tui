@@ -102,4 +102,11 @@ jobs:
           fi
           git for-each-ref "refs/tags/$TAG" --format='%(contents)' > /tmp/release-notes.md
           TITLE="$(head -1 /tmp/release-notes.md)"
-          gh release create "$TAG" --verify-tag --notes-file /tmp/release-notes.md --title "$TITLE"
+          # The dispatcher may have minted the release before this job ran
+          # (the 2026-12-28 v2.11.0 race): an existing release with the
+          # tag is success, not a failure.
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "release $TAG already exists; leaving it as minted"
+          else
+            gh release create "$TAG" --verify-tag --notes-file /tmp/release-notes.md --title "$TITLE"
+          fi

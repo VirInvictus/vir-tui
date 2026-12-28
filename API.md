@@ -33,7 +33,7 @@ The full exported surface of `vir_tui`, with the contract each name carries. Eve
 
 All raise **`CancelledError`** when the user cancels (Esc in the TUI, Ctrl-C/EOF at a text prompt), except `_prompt_str`-shaped internals. A multi-prompt handler aborts as one unit.
 
-- **`ask(label, default)`**: one string prompt; returns the entered value (default on bare Enter). The curses prompt starts pre-filled with the default, and explicitly clearing it (Ctrl-U, backspace) returns `""` rather than resurrecting the default.
+- **`ask(label, default)`**: one string prompt; returns the entered value (default on bare Enter). The curses prompt starts pre-filled with the default, carries full cursor editing (#31: Left/Right/Home/End and Ctrl-A/B/E/F move, Backspace/Delete remove around the insertion point, typing inserts at it, and the viewport slides to keep the cursor visible under long CJK values), and explicitly clearing it (Ctrl-U, backspace) returns `""` rather than resurrecting the default.
 - **`ask_yn(label, default="N")`**: yes/no.
 - **`confirm(label, default=False, *, danger=False)`**: yes/no gate for destructive actions; `danger` prefixes the label, forces the safe No default regardless of `default`, and approves only an explicit `y`/`yes`, so neither bare Enter nor a word that merely starts with y can authorize anything. Ordinary prompts keep the caller's default and the lenient starts-with-y reading.
 - **`prompt_int(label, default)`**: re-asks until numeric.
@@ -60,6 +60,14 @@ Opt-in additive surface for formatted cards (#56); everything builds on the untr
 - **`draw_document(stdscr, document, y, x, width, pair=CP_ITEM)`**: draws the same wrap math into the session screen through the public `safe_addstr`, one `addstr` per styled run, x advancing by display cells. Attributes ride the caller's `CP_*` color pair (theme-aware like every widget) with the flag map bold → `A_BOLD`, underline → `A_UNDERLINE`, dim/code → `A_DIM`; italic and strike degrade (no portable curses attribute). Out-of-bounds writes are swallowed; returns the row count so hosts can stack or scroll past the document. Shares `_document_rows` with `render_document`, so both paths break lines identically at the same width.
 - **`panel_lines(title, subtitle=..., body=..., metadata=..., width=46, ansi=None)`**: the framed card: caller-supplied title (inline on the top rail when it fits, centered row otherwise), optional subtitle, optional body Document, and optional `(key, value)` metadata rows; frame glyphs follow `configure_theme`; rows pad by visible cells so styling never distorts geometry.
 - **`print_panel(...)`**: prints `panel_lines` to stdout, like `box_menu` does for menus.
+
+## Image placement (`vir_tui.graphics`, #59)
+
+Optional, opt-in, and conservative: one backend (the Kitty graphics protocol), host-provided trusted payloads, and every unavailable state a quiet fallback.
+
+- **`images_enabled()`**: whether placement may write — the explicit `VIR_TUI_IMAGES=1` enable (`0` overrides even that), interactive stdout, and no live curses session (graphics bytes would corrupt its screen). Unset, pipes, redirects, and CI are all off by default; SSH/tmux capability is never guessed.
+- **`place_image(payload, columns=..., rows=...)`**: places the host's trusted bytes (e.g. a cover JPEG the host already converted) sized to cells at the cursor through the Kitty APC with id and 4096-char base64 continuation chunking; returns the image id for `delete_image`, or `None` when unavailable (nothing written). Payloads bound at 8 MiB and dimensions must be positive: violations raise `ValueError` (a host bug, not a degrade state).
+- **`delete_image(image_id)` / `delete_all_images()`**: the placement pairing rule; no-ops when unavailable.
 
 ## Decision queue
 

@@ -1245,6 +1245,55 @@ def test_tui_prompt_ctrl_u_clears_the_default(monkeypatch, one_shot_screen):
     assert menu._tui_prompt_str("Search", "old_query") == ""
 
 
+def test_tui_prompt_inserts_before_the_cursor(monkeypatch, one_shot_screen):
+    # #31's repro: Left then X used to append after the tail ("abcX");
+    # with cursor editing the insertion point moves and X lands before c.
+    import curses as _curses
+
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    one_shot_screen.keys = iter([_curses.KEY_LEFT, "X", "\r"])
+    assert menu._tui_prompt_str("T", "abc") == "abXc"
+
+
+def test_tui_prompt_home_end_delete_and_insert(monkeypatch, one_shot_screen):
+    import curses as _curses
+
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    # Home parks at the head, Delete removes the first character, End
+    # jumps to the tail, and a typed character appends there.
+    keys = [
+        _curses.KEY_HOME,
+        _curses.KEY_DC,
+        _curses.KEY_END,
+        "z",
+        "\r",
+    ]
+    one_shot_screen.keys = iter(keys)
+    assert menu._tui_prompt_str("T", "abc") == "bcz"
+
+    # Backspace at the cursor removes the character before it, not the
+    # buffer's last (the cursor sits between "ab" and "c").
+    keys = [_curses.KEY_LEFT, "\x7f", "\r"]
+    one_shot_screen.keys = iter(keys)
+    assert menu._tui_prompt_str("T", "abc") == "ac"
+
+
+def test_tui_prompt_wide_value_keeps_the_cursor_visible(monkeypatch, one_shot_screen):
+    # #31 + #26: a CJK value wider than the viewport must not split a
+    # wide character, and editing deep inside it slides the window; the
+    # recorded cursor move stays inside the box.
+    import curses as _curses
+
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    value = "\u65e5" * 30  # 30 wide characters = 60 cells > the 46-cell box
+    keys = [_curses.KEY_HOME, "X", "\r"]
+    one_shot_screen.keys = iter(keys)
+    got = menu._tui_prompt_str("T", value)
+    assert got == "X" + value
+    moves = one_shot_screen.moves
+    assert moves and all(0 <= x < 80 for _y, x in moves)
+
+
 def test_pager_search_clears_on_an_emptied_prompt(monkeypatch, one_shot_screen):
     # Ctrl-U + Enter at the pager's "/" prompt used to silently keep the
     # old query (#6).
@@ -3376,3 +3425,84 @@ def test_queue_fallback_commands(monkeypatch, capsys):
     commands = iter(["q"])
     monkeypatch.setattr(builtins, "input", lambda prompt="": next(commands))
     assert review.review_queue("Q", items) is None
+
+
+# --- 2.12.0 (#59): optional Kitty graphics placement -----------------------------
+
+
+def _graphics_enabled(monkeypatch):
+    from vir_tui import graphics
+
+    monkeypatch.setenv("VIR_TUI_IMAGES", "1")
+    monkeypatch.setattr(graphics, "_stdout_is_tty", lambda: True)
+    monkeypatch.setattr(menu, "tui_active", lambda: False)
+
+
+def test_place_image_chunks_and_pairs_with_delete(monkeypatch, capsys):
+    from vir_tui import graphics
+
+    _graphics_enabled(monkeypatch)
+    image_id = graphics.place_image(b"JPEG!" * 2000, columns=20, rows=6)
+    assert image_id == 1
+    stream = capsys.readouterr().out
+    # The APC wraps every chunk (the head carries the geometry and id),
+    # and only the last chunk closes the continuation: 10000 source
+    # bytes are 13336 base64 chars, ceil(13336/4096) = 4 chunks.
+    assert stream.count("\x1b_G") == 4
+    assert "i=1" in stream and "c=20" in stream and "r=6" in stream
+    assert "m=1;" in stream and "m=0;" in stream
+    graphics.delete_image(image_id)
+    tail = capsys.readouterr().out
+    assert f"a=d,d=i,i={image_id}" in tail
+    graphics.delete_all_images()
+    assert "a=d,d=A" in capsys.readouterr().out
+
+
+def test_place_image_bounds_are_host_bug_errors():
+    from vir_tui import graphics
+
+    for payload, columns, rows in (
+        (b"", 2, 2),
+        (b"x" * (graphics.MAX_PAYLOAD_BYTES + 1), 2, 2),
+        (b"x", 0, 2),
+        (b"x", 2, 0),
+    ):
+        try:
+            graphics.place_image(payload, columns=columns, rows=rows)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"expected ValueError for {(columns, rows, len(payload))}"
+            )
+
+
+def test_images_default_off_and_explicit_disable_overrides(monkeypatch, capsys):
+    from vir_tui import graphics
+
+    monkeypatch.delenv("VIR_TUI_IMAGES", raising=False)
+    monkeypatch.setattr(graphics, "_stdout_is_tty", lambda: True)
+    monkeypatch.setattr(menu, "tui_active", lambda: False)
+    assert graphics.images_enabled() is False
+    assert graphics.place_image(b"x", columns=1, rows=1) is None
+    assert capsys.readouterr().out == ""
+
+    monkeypatch.setenv("VIR_TUI_IMAGES", "0")
+    assert graphics.images_enabled() is False
+    assert graphics.place_image(b"x", columns=1, rows=1) is None
+    assert capsys.readouterr().out == ""
+
+
+def test_images_fall_back_for_pipes_and_curses_sessions(monkeypatch, capsys):
+    from vir_tui import graphics
+
+    monkeypatch.setenv("VIR_TUI_IMAGES", "1")
+    monkeypatch.setattr(graphics, "_stdout_is_tty", lambda: False)
+    monkeypatch.setattr(menu, "tui_active", lambda: False)
+    assert graphics.images_enabled() is False
+
+    monkeypatch.setattr(graphics, "_stdout_is_tty", lambda: True)
+    monkeypatch.setattr(menu, "tui_active", lambda: True)
+    assert graphics.images_enabled() is False
+    assert graphics.place_image(b"x", columns=1, rows=1) is None
+    assert capsys.readouterr().out == ""

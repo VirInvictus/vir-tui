@@ -1510,13 +1510,19 @@ def _tui_select(
 
 
 def _tui_prompt_str(label: str, default: str | None) -> str | None:
-    """Boxed single-line prompt. Enter accepts (bare Enter = the default);
-    Esc cancels and returns None; Ctrl-U clears the field."""
+    """Boxed single-line prompt with full cursor editing (#31): Left,
+    Right, Home, End, and Ctrl-A/E move the insertion point; Backspace
+    and Delete remove around it; printable input inserts at it (the old
+    append-only model is gone). The viewport keeps the cursor visible,
+    sliding under long values instead of pinning the tail. Enter accepts
+    (bare Enter = the default); Esc cancels and returns None; Ctrl-U
+    clears the field."""
     BOX_W = _TUI_BOX_W
 
     def _run(stdscr) -> str | None:
         _curs_set(1)
         buf = list(default or "")
+        pos = len(buf)
 
         while True:
             stdscr.erase()
@@ -1561,12 +1567,31 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
             )
             y += 1
 
-            display = "".join(buf)
-            max_input = inner - 4
-            if _cell_width(display) > max_input:
-                visible = "\u2026" + _tail_cells(display, max_input - 1)
-            else:
-                visible = display
+            max_input = max(1, inner - 4)
+            # The viewport keeps the insertion point visible (#31): fill
+            # cells leftward from the cursor first (so a cursor parked at
+            # the end still sees the tail, as before), then rightward with
+            # what remains; ellipses mark each truncated side and drop a
+            # straddling wide character rather than splitting it.
+            left_room = max_input
+            start = pos
+            while start > 0:
+                cw = _cell_width(buf[start - 1])
+                if left_room < cw:
+                    break
+                left_room -= cw
+                start -= 1
+            right_room = left_room
+            end = pos
+            while end < len(buf):
+                cw = _cell_width(buf[end])
+                if right_room < cw:
+                    break
+                right_room -= cw
+                end += 1
+            prefix = "\u2026" if start > 0 else ""
+            suffix = "\u2026" if end < len(buf) else ""
+            visible = prefix + "".join(buf[start:end]) + suffix
             input_text = _pad_cells(f" > {visible}", inner)
             _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
             _safe_addstr(stdscr, y, bx + 1, input_text, curses.color_pair(_CP_ITEM))
@@ -1579,7 +1604,9 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
             )
             y += 2
 
-            hints = "\u23ce Accept  Esc Cancel  Ctrl-U Clear"
+            hints = (
+                "\u2190\u2192 Home End Edit  \u23ce Accept  Esc Cancel  Ctrl-U Clear"
+            )
             # Narrow panes: truncate to the terminal, same rule as the
             # menu's hints (#26).
             hints_w = min(_cell_width(hints), w)
@@ -1592,11 +1619,13 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
                 curses.color_pair(_CP_HINT) | curses.A_DIM,
             )
 
-            # The cursor tracks the visible tail (which carries an ellipsis
-            # and drops straddling wide characters), not the full buffer
-            # capped at max_input: those disagree by a cell whenever the
-            # tail drops a wide character (#6).
-            cursor_x = bx + 4 + _cell_width(visible)
+            # The cursor sits at the insertion point inside the viewport
+            # (#31): the " > " gutter, the leading ellipsis if shown, then
+            # the cells of the visible text before pos (#6's wide-character
+            # rule carries over: cells of what is actually drawn).
+            cursor_x = (
+                bx + 4 + _cell_width(prefix) + _cell_width("".join(buf[start:pos]))
+            )
             try:
                 stdscr.move(input_y, min(cursor_x, bx + box_w - 2))
             except curses.error:
@@ -1612,14 +1641,28 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
             elif key in (27, "\x1b"):
                 return None  # Esc cancels; it must never launch with defaults
             elif key in (curses.KEY_BACKSPACE, 127, 8, "\x7f", "\x08"):
-                if buf:
-                    buf.pop()
+                if pos > 0:
+                    del buf[pos - 1]
+                    pos -= 1
+            elif key in (curses.KEY_DC, 4):  # Delete / Ctrl-D: remove at the cursor
+                if pos < len(buf):
+                    del buf[pos]
+            elif key in (curses.KEY_LEFT, 2):  # Left / Ctrl-B
+                pos = max(pos - 1, 0)
+            elif key in (curses.KEY_RIGHT, 6):  # Right / Ctrl-F
+                pos = min(pos + 1, len(buf))
+            elif key in (curses.KEY_HOME, 1):  # Home / Ctrl-A
+                pos = 0
+            elif key in (curses.KEY_END, 5):  # End / Ctrl-E
+                pos = len(buf)
             elif key in (21, "\x15"):  # Ctrl-U: clear the field (pre-filled defaults)
                 buf.clear()
+                pos = 0
             elif key == curses.KEY_RESIZE:
                 pass
             elif isinstance(key, str) and key.isprintable():
-                buf.append(key)
+                buf.insert(pos, key)
+                pos += 1
 
     try:
         return _with_screen(_run)

@@ -1,0 +1,131 @@
+"""Optional terminal-image placement (#59): one conservative backend, the
+Kitty graphics protocol (Ghostty and Kitty exercise it; other
+Kitty-compatible terminals make no promise this module tests).
+
+The trust boundary is the host's: vir-tui places and deletes image
+payloads it is HANDED, and never fetches, reads files, or decodes
+(ordinary Calibre JPEG conversion is a host adapter concern; stdlib-only
+stands). Placement is opt-in twice over: the environment must explicitly
+enable it (``VIR_TUI_IMAGES=1``), and stdout must be an interactive
+terminal that no curses session currently owns (graphics bytes would
+corrupt a curses-owned screen). SSH/tmux/multiplexer capability is never
+guessed: without the explicit enable, everything degrades to the text
+path, and ``VIR_TUI_IMAGES=0`` overrides even the explicit enable.
+Placement pairs with deletion (by id or all), payloads are bounded, and
+every unavailable state is a quiet ``None``/no-op fallback, never a hang:
+nothing here queries the terminal and waits for an answer.
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import sys
+
+from . import menu
+
+MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
+_CHUNK = 4096  # source bytes per APC chunk (the protocol's line limit)
+
+_next_id = 0
+
+
+def _explicit_env() -> str | None:
+    """The raw VIR_TUI_IMAGES value, or None when unset."""
+    return os.environ.get("VIR_TUI_IMAGES")
+
+
+def _stdout_is_tty() -> bool:
+    try:
+        return os.isatty(sys.stdout.fileno())
+    except OSError, ValueError:
+        return False
+
+
+def images_enabled() -> bool:
+    """Whether image placement may write to stdout: the explicit
+    ``VIR_TUI_IMAGES=1`` enable (``0`` overrides even that), an
+    interactive stdout that no curses session owns. Anything else --
+    unset, pipes, redirects, CI, dumb terminals, a live TUI session --
+    is a graceful no."""
+    raw = _explicit_env()
+    if raw is None:
+        return False
+    if raw.strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if raw.strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    if not _stdout_is_tty():
+        return False
+    return not menu.tui_active()
+
+
+def place_image(payload: bytes, *, columns: int, rows: int) -> int | None:
+    """Place one image (the host's trusted bytes, e.g. a cover JPEG)
+    sized to ``columns`` x ``rows`` terminal cells at the cursor, and
+    return the Kitty image id for a later ``delete_image``. ``None``
+    means images are unavailable (disabled, noninteractive, or a curses
+    session owns stdout): nothing was written. Raises ``ValueError`` on
+    an out-of-bounds payload or dimensions -- a host bug, not a
+    degrade-to-text state."""
+    if not isinstance(payload, (bytes, bytearray)):
+        raise TypeError(
+            f"payload must be bytes, not {type(payload).__name__} (a host bug)"
+        )
+    payload = bytes(payload)
+    if not payload:
+        raise ValueError("payload is empty")
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise ValueError(
+            f"payload of {len(payload)} bytes exceeds the {MAX_PAYLOAD_BYTES}-byte bound"
+        )
+    if not (isinstance(columns, int) and columns >= 1):
+        raise ValueError("columns must be a positive integer")
+    if not (isinstance(rows, int) and rows >= 1):
+        raise ValueError("rows must be a positive integer")
+    if not images_enabled():
+        return None
+    global _next_id
+    _next_id += 1
+    image_id = _next_id
+    encoded = base64.b64encode(payload).decode("ascii")
+    chunks = [encoded[i : i + _CHUNK] for i in range(0, len(encoded), _CHUNK)]
+    head = (
+        f"\x1b_Gi={image_id},f=32,s={len(payload)},"
+        f"c={columns},r={rows},m={1 if len(chunks) > 1 else 0};"
+    )
+    pieces = []
+    for index, chunk in enumerate(chunks):
+        more = 1 if index + 1 < len(chunks) else 0
+        pieces.append(f"\x1b_Gm={more};{chunk}\x1b\\")
+    body = head + chunks[0] + "\x1b\\" + "".join(pieces[1:])
+    try:
+        sys.stdout.write(body)
+        sys.stdout.flush()
+    except OSError, ValueError:
+        return None
+    return image_id
+
+
+def delete_image(image_id: int) -> None:
+    """Delete one placed image by id (the placement pairing rule: a host
+    that placed must delete). A no-op when images are unavailable."""
+    if not images_enabled():
+        return
+    try:
+        sys.stdout.write(f"\x1b_Ga=d,d=i,i={image_id},q=2\x1b\\")
+        sys.stdout.flush()
+    except OSError, ValueError:
+        pass
+
+
+def delete_all_images() -> None:
+    """Delete every image the terminal holds (panel teardown). A no-op
+    when images are unavailable."""
+    if not images_enabled():
+        return
+    try:
+        sys.stdout.write("\x1b_Ga=d,d=A,q=2\x1b\\")
+        sys.stdout.flush()
+    except OSError, ValueError:
+        pass

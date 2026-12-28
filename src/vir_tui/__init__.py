@@ -53,6 +53,12 @@ from .menu import (
     fallback_input,
     capture_output,
 )
+from .graphics import (
+    delete_all_images,
+    delete_image,
+    images_enabled,
+    place_image,
+)
 from .richtext import (
     Document,
     Heading,
@@ -106,12 +112,15 @@ __all__ = [
     "color",
     "configure_theme",
     "confirm",
+    "delete_all_images",
+    "delete_image",
     "draw_document",
     "dry_run",
     "error",
     "fallback_input",
     "flash",
     "html_to_document",
+    "images_enabled",
     "info",
     "interactive_session",
     "notify",
@@ -119,6 +128,7 @@ __all__ = [
     "out_note",
     "panel_lines",
     "pause",
+    "place_image",
     "print_header",
     "print_panel",
     "print_summary",
