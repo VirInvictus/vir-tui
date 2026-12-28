@@ -68,14 +68,24 @@ _FORMATS = (32, 100)
 
 
 def place_image(
-    payload: bytes, *, columns: int, rows: int, format: int = 32
+    payload: bytes,
+    *,
+    columns: int,
+    rows: int,
+    format: int = 100,
+    pixel_size: tuple[int, int] | None = None,
 ) -> int | None:
     """Place one image (the host's trusted bytes) sized to ``columns`` x
     ``rows`` terminal cells at the cursor, and return the Kitty image id
     for a later ``delete_image``. ``format`` declares the payload's wire
-    format: 32 is raw RGBA bytes, 100 is PNG bytes -- the payload must
-    match, and converting other encodings (a cover JPEG to PNG, say) is
-    the host adapter's responsibility. ``None`` means images are
+    format: 100 is PNG bytes (the default; the terminal decodes its own
+    pixel dimensions, so none are sent) and 32 is raw RGBA bytes, which
+    REQUIRES ``pixel_size=(width, height)`` -- the protocol's ``s``/``h``
+    fields are pixel dimensions, and sending anything else there makes a
+    terminal scale the image to an absurd size (observed live 2026-12-28:
+    a payload byte count in ``s`` blew a 24-column cover up to the full
+    screen in Ghostty). Converting other encodings (a cover JPEG to PNG,
+    say) is the host adapter's responsibility. ``None`` means images are
     unavailable (disabled, noninteractive, or a curses session owns
     stdout): nothing was written. Raises ``ValueError`` on an
     out-of-bounds payload or dimensions and ``TypeError`` on a
@@ -97,9 +107,21 @@ def place_image(
         raise ValueError("rows must be a positive integer")
     if format not in _FORMATS:
         raise ValueError(
-            f"format must be one of {_FORMATS} (32 raw RGBA, 100 PNG); "
+            f"format must be one of {_FORMATS} (100 PNG, 32 raw RGBA); "
             "other encodings need a host-side conversion"
         )
+    pixel_fields = ""
+    if format == 32:
+        if (
+            not isinstance(pixel_size, tuple)
+            or len(pixel_size) != 2
+            or not all(isinstance(v, int) and v >= 1 for v in pixel_size)
+        ):
+            raise ValueError(
+                "format=32 carries raw RGBA bytes and needs "
+                "pixel_size=(width, height) in pixels"
+            )
+        pixel_fields = f"s={pixel_size[0]},h={pixel_size[1]},"
     if not images_enabled():
         return None
     global _next_id
@@ -110,9 +132,11 @@ def place_image(
     # q=2 suppresses every terminal response: nothing here reads them,
     # and an unanswered ACK would land in the shell's input once this
     # process exits (observed live 2026-12-28: `^[_Gi=1;OK^[\` echoed at
-    # the prompt after every placement).
+    # the prompt after every placement). No s/h for PNG: the terminal
+    # decodes the payload's own dimensions, and a wrong s scales the
+    # image to absurdity.
     head = (
-        f"\x1b_Gi={image_id},f={format},s={len(payload)},"
+        f"\x1b_Gi={image_id},f={format},{pixel_fields}"
         f"c={columns},r={rows},q=2,m={1 if len(chunks) > 1 else 0};"
     )
     pieces = []

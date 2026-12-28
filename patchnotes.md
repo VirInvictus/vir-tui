@@ -1,3 +1,7 @@
+# 2.12.3 (2026-12-28): Send pixel dimensions only where the protocol wants them
+
+From Brandon's first full-screen cover render (the live #362 smoke): `place_image` put the payload's BYTE LENGTH into the protocol's `s` field, which is the image's WIDTH IN PIXELS -- Ghostty scaled a 24-column cover to a full-screen giant. PNG placements (`format=100`, now the default) send no pixel fields at all (the terminal decodes the payload's own dimensions); raw RGBA (`format=32`) requires `pixel_size=(width, height)` and refuses without it. Suite 178 to 179.
+
 # 2.12.2 (2026-12-28): Quiet the graphics placement responses
 
 Follow-up to 2.12.0 (#59), from the first live smoke test: `place_image`'s control head did not set the protocol's `q` flag, so the terminal's ACK (`Gi=1;OK`) landed on the tty after the placing process exited and the shell echoed it as garbage. The head now carries `q=2` (all responses suppressed, matching this module's never-reads-responses design; the continuation chunks ride the head's settings). Suite grew by one assertion.

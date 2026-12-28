@@ -3480,6 +3480,34 @@ def test_place_image_carries_the_declared_format(monkeypatch, capsys):
             raise AssertionError(f"format {bad} must refuse")
 
 
+def test_place_image_png_omits_pixel_fields_and_32_requires_them(monkeypatch, capsys):
+    # Live smoke 2026-12-28: a payload byte count in the protocol's `s`
+    # field (pixel width) blew the cover up to the full screen. PNG
+    # carries no pixel fields at all; raw RGBA requires pixel_size.
+    from vir_tui import graphics
+
+    _graphics_enabled(monkeypatch)
+    image_id = graphics.place_image(b"\x89PNG-bytes", columns=24, rows=36, format=100)
+    assert image_id is not None
+    stream = capsys.readouterr().out
+    assert "f=100" in stream
+    assert "s=" not in stream and "h=" not in stream
+
+    try:
+        graphics.place_image(b"\x00" * 16, columns=2, rows=2, format=32)
+    except ValueError as exc:
+        assert "pixel_size" in str(exc)
+    else:
+        raise AssertionError("format=32 without pixel_size must refuse")
+
+    image_id = graphics.place_image(
+        b"\x00" * 16, columns=2, rows=2, format=32, pixel_size=(2, 2)
+    )
+    assert image_id is not None
+    stream = capsys.readouterr().out
+    assert "s=2,h=2," in stream
+
+
 def test_place_image_bounds_are_host_bug_errors():
     from vir_tui import graphics
 
