@@ -3458,6 +3458,24 @@ def test_place_image_chunks_and_pairs_with_delete(monkeypatch, capsys):
     assert "a=d,d=A" in capsys.readouterr().out
 
 
+def test_place_image_carries_the_declared_format(monkeypatch, capsys):
+    from vir_tui import graphics
+
+    _graphics_enabled(monkeypatch)
+    image_id = graphics.place_image(b"\x89PNG-bytes", columns=10, rows=4, format=100)
+    assert image_id is not None
+    stream = capsys.readouterr().out
+    assert "f=100" in stream
+    graphics.delete_image(image_id)
+    for bad in (0, 1, 200):
+        try:
+            graphics.place_image(b"x", columns=1, rows=1, format=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"format {bad} must refuse")
+
+
 def test_place_image_bounds_are_host_bug_errors():
     from vir_tui import graphics
 

@@ -60,14 +60,26 @@ def images_enabled() -> bool:
     return not menu.tui_active()
 
 
-def place_image(payload: bytes, *, columns: int, rows: int) -> int | None:
-    """Place one image (the host's trusted bytes, e.g. a cover JPEG)
-    sized to ``columns`` x ``rows`` terminal cells at the cursor, and
-    return the Kitty image id for a later ``delete_image``. ``None``
-    means images are unavailable (disabled, noninteractive, or a curses
-    session owns stdout): nothing was written. Raises ``ValueError`` on
-    an out-of-bounds payload or dimensions -- a host bug, not a
-    degrade-to-text state."""
+# The Kitty wire formats place_image can declare. 32 carries raw RGBA
+# bytes; 100 carries PNG bytes. Anything else (JPEG among them) is not a
+# Kitty transport format: converting it is the host adapter's job, not
+# this module's.
+_FORMATS = (32, 100)
+
+
+def place_image(
+    payload: bytes, *, columns: int, rows: int, format: int = 32
+) -> int | None:
+    """Place one image (the host's trusted bytes) sized to ``columns`` x
+    ``rows`` terminal cells at the cursor, and return the Kitty image id
+    for a later ``delete_image``. ``format`` declares the payload's wire
+    format: 32 is raw RGBA bytes, 100 is PNG bytes -- the payload must
+    match, and converting other encodings (a cover JPEG to PNG, say) is
+    the host adapter's responsibility. ``None`` means images are
+    unavailable (disabled, noninteractive, or a curses session owns
+    stdout): nothing was written. Raises ``ValueError`` on an
+    out-of-bounds payload or dimensions and ``TypeError`` on a
+    non-bytes payload -- host bugs, not degrade-to-text states."""
     if not isinstance(payload, (bytes, bytearray)):
         raise TypeError(
             f"payload must be bytes, not {type(payload).__name__} (a host bug)"
@@ -83,6 +95,11 @@ def place_image(payload: bytes, *, columns: int, rows: int) -> int | None:
         raise ValueError("columns must be a positive integer")
     if not (isinstance(rows, int) and rows >= 1):
         raise ValueError("rows must be a positive integer")
+    if format not in _FORMATS:
+        raise ValueError(
+            f"format must be one of {_FORMATS} (32 raw RGBA, 100 PNG); "
+            "other encodings need a host-side conversion"
+        )
     if not images_enabled():
         return None
     global _next_id
@@ -91,7 +108,7 @@ def place_image(payload: bytes, *, columns: int, rows: int) -> int | None:
     encoded = base64.b64encode(payload).decode("ascii")
     chunks = [encoded[i : i + _CHUNK] for i in range(0, len(encoded), _CHUNK)]
     head = (
-        f"\x1b_Gi={image_id},f=32,s={len(payload)},"
+        f"\x1b_Gi={image_id},f={format},s={len(payload)},"
         f"c={columns},r={rows},m={1 if len(chunks) > 1 else 0};"
     )
     pieces = []

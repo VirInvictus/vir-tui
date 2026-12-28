@@ -1,3 +1,7 @@
+# 2.12.1 (2026-12-28): Declare the Kitty wire format on placed images
+
+Follow-up to 2.12.0 (#59), found while scoping CalibreQuarry #362's cover rendering: `place_image` hardcoded Kitty's `f=32` (raw RGBA), which no real cover payload matches. The new `format=` parameter carries the wire format honestly -- 32 for raw RGBA bytes, 100 for PNG bytes, anything else refused with the conversion note -- because a JPEG cover cannot travel as either: converting it is the host adapter's job, not this module's. Suite 177 to 178.
+
 # 2.12.0 (2026-12-28): Edit the middle of a boxed prompt and place images through Kitty graphics
 
 Two features with one unlock behind them (issues #31 and #59, maintainer approval recorded 2026-12-28: the wave was explicitly un-parked to unblock CalibreQuarry's optional covers, its #362). Additive minor: no existing contract changes; `render_document`, `panel_lines`, and the prompt defaults are untouched.
