@@ -12,6 +12,7 @@ runs a command loop with the same semantics.
 """
 
 import difflib
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -21,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 from . import menu
 from .core import _sanitize_controls
 from .menu import _single_line
-from .richtext import Document, render_document
+from .richtext import Document, Style, _document_rows, _run_attr, render_document
 
 if TYPE_CHECKING:
     from curses import window as _CursesWindow
@@ -115,6 +116,18 @@ def _detail_lines(item: ReviewItem, width: int) -> list[str]:
     return []
 
 
+def _pane_rows(lines: list[str]) -> list[list[tuple[str, Style]]]:
+    """Plain pane lines in the run shape rich-text rows use."""
+    return [[(_single_line(ln), Style())] for ln in lines]
+
+
+def _status_row(left: str, status: str, width: int) -> str:
+    """The queue's top row: ``left`` clipped to make room for ``status`` at
+    the right edge, exactly ``width`` cells."""
+    room = max(0, width - menu._cell_width(status) - 3)
+    return menu._pad_cells(f" {menu._pad_cells(left, room)} {status}", width)
+
+
 def _visible(items: Sequence[ReviewItem], query: str) -> list[ReviewItem]:
     """The rows the filter currently shows; bulk operations stop here."""
     if not query:
@@ -192,10 +205,9 @@ def _queue_curses(
                 sel = max(len(shown) - 1, 0)
             stdscr.erase()
             h, w = stdscr.getmaxyx()
-            menu.safe_addstr(
-                stdscr, 0, 0, menu._fit_cells(f" {title} ", w), curses.A_REVERSE
-            )
-            status = f" filter:{query}" if query else ""
+            item_attr = curses.color_pair(menu.CP_ITEM)
+            it = shown[sel] if shown else None
+            left = title
             max_rows = max(1, h - 3)
             diff_width = max(w - 1, 1)
             if pane == "diff" and side_by_side and diff_width < 46:
@@ -206,35 +218,66 @@ def _queue_curses(
                 top = max(top, sel - max_rows + 1)
                 last = max(0, len(shown) - 1)
                 window = shown[top : top + max_rows]
-                for i, it in enumerate(window):
-                    badge = _BADGE[decisions[it.id]]
-                    mark = ">" if top + i == sel else " "
-                    attr = curses.A_REVERSE if top + i == sel else curses.A_NORMAL
-                    line = f"{mark}{badge} {_single_line(it.label)}"
-                    menu.safe_addstr(stdscr, 1 + i, 0, menu._fit_cells(line, w), attr)
+                for i, row in enumerate(window):
+                    badge = _BADGE[decisions[row.id]]
+                    mark, attr = " ", item_attr
+                    if top + i == sel:
+                        mark = ">"
+                        attr = curses.color_pair(menu.CP_SELECTED) | curses.A_BOLD
+                    line = f"{mark}{badge} {_single_line(row.label)}"
+                    menu.safe_addstr(stdscr, 1 + i, 0, menu._pad_cells(line, w), attr)
             else:
-                it = shown[sel] if shown else None
-                if it is None:
-                    lines: list[str] = []
-                elif pane == "detail":
-                    lines = _detail_lines(it, max(w - 2, 1))
+                if pane == "detail":
+                    mode = "Detail"
                 else:
-                    if it.diff is None:
-                        lines = ["(no diff for this row)"]
-                    else:
-                        lines = _diff_lines(
-                            it.diff,
-                            side_by_side=side_by_side,
-                            width=diff_width,
+                    layout = "side-by-side" if side_by_side else "unified"
+                    mode = f"Diff: {layout}"
+                left = f"[{mode}] {_single_line(it.label)}" if it else f"[{mode}]"
+                rows: list[list[tuple[str, Style]]] = []
+                if it is None:
+                    pass
+                elif pane == "detail" and isinstance(it.detail, Document):
+                    # The styled runs, not the flattened text (#85).
+                    rows = _document_rows(it.detail, max(w - 2, 1))
+                elif pane == "detail":
+                    rows = _pane_rows(_detail_lines(it, max(w - 2, 1)))
+                elif it.diff is None:
+                    rows = _pane_rows(["(no diff for this row)"])
+                else:
+                    rows = _pane_rows(
+                        _diff_lines(
+                            it.diff, side_by_side=side_by_side, width=diff_width
                         )
-                last = max(0, len(lines) - max_rows)
+                    )
+                last = max(0, len(rows) - max_rows)
                 pane_top = min(pane_top, last)
-                for i, ln in enumerate(lines[pane_top : pane_top + max_rows]):
-                    line = menu._fit_cells(f" {_single_line(ln)}", w)
-                    menu.safe_addstr(stdscr, 1 + i, 0, line, curses.A_NORMAL)
+                for i, runs in enumerate(rows[pane_top : pane_top + max_rows]):
+                    x = 1
+                    for text, style in runs:
+                        text = menu._fit_cells(_single_line(text), max(0, w - x))
+                        attr = _run_attr(style, menu.CP_ITEM)
+                        menu.safe_addstr(stdscr, 1 + i, x, text, attr)
+                        x += menu._cell_width(text)
+            tally = Counter(decisions.values())
+            status = (
+                f"row {sel + 1 if shown else 0}/{len(shown)} · "
+                f"a:{tally[Decision.ACCEPT]} r:{tally[Decision.REJECT]} "
+                f"d:{tally[Decision.DEFER]} p:{tally[Decision.PENDING]}"
+            )
+            menu.safe_addstr(
+                stdscr,
+                0,
+                0,
+                _status_row(left, status, w),
+                curses.color_pair(menu.CP_TITLE) | curses.A_BOLD,
+            )
             hints = "a/r/d decide · p clear · A/R/D visible · / filter · v detail · Tab diff · s layout · c commit · q cancel"
-            hint_line = menu._fit_cells(hints + _single_line(status), max(0, w - 1))
-            menu.safe_addstr(stdscr, h - 2, 0, hint_line, curses.A_DIM)
+            if query:
+                # First, or an 80-column terminal clips it off the end.
+                hints = f"filter:{_single_line(query)} · {hints}"
+            hint_line = menu._fit_cells(hints, max(0, w - 1))
+            hint_attr = curses.color_pair(menu.CP_HINT) | curses.A_DIM
+            menu.safe_addstr(stdscr, h - 2, 0, hint_line, hint_attr)
             stdscr.refresh()
 
             key = stdscr.get_wch()

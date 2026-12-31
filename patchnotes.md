@@ -1,3 +1,22 @@
+# 2.17.0 (2026-12-31): Theme the review queue and highlight every match
+
+- **Review queue colors (#85)**: `review_queue` now follows the theme, so
+  `preset="hacker"` and custom `color_pairs` apply to it like every other
+  widget.
+- **Review queue status (#85)**: the top row shows the position among the
+  visible rows and how many rows are accepted, rejected, deferred and pending
+  (`row 4/30 · a:1 r:1 d:1 p:27`). With a pane open it names the pane and its
+  row. An active filter now leads the hint line, which used to cut it off at 80
+  columns.
+- **Styled details (#85)**: a `Document` in the detail pane keeps its bold,
+  underlined and dim text.
+- **Pager search (#86)**: every match on a line is highlighted, not only the
+  first. `n` and `N` still move line by line.
+- **Menu filter (#91)**: typing to filter a long menu underlines the matched
+  text in each row. Unfiltered menus look the same as before.
+- **Tests**: 316 pass on Linux. The widgets were also checked in a real
+  terminal in both themes, at 80 and 34 columns.
+
 # 2.16.0 (2026-12-31): One image wire path and checked public exports
 
 - **Interrupted images (#90)**: pressing Ctrl-C while an image was being sent

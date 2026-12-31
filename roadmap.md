@@ -95,6 +95,10 @@ history); the living part is Open / parked below.
   cursor-anchored image helpers deprecated for 3.0, #81 complete `__all__`,
   and #93 pyright and annotation rules in CI.
 
+- **2.17.0 (2026-12-31 issue sweep, batch 3)**: #85 the review queue follows
+  the theme and shows position, tally and open pane, #86 every pager match
+  highlighted, and #91 filter matches underlined in menus.
+
 ## Open / parked
 
 Open bugs live in the GitHub issue tracker. Reopened feature work:

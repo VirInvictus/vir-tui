@@ -1,5 +1,6 @@
 import base64
 import builtins
+import itertools
 import os
 import pty
 import re
@@ -3655,12 +3656,13 @@ def test_queue_fits_wide_text_to_screen_cells(monkeypatch):
         "x", text, detail=text, diff=review.DiffView("old", text, filename=text)
     )
     screen = StrictScreen(["v", "\t", "q"], w=20)
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
     monkeypatch.setattr(menu, "_USE_CURSES", True)
     monkeypatch.setattr(menu, "_with_screen", lambda run: run(screen))
     assert review.review_queue(text, [item]) is None
     drawn = [line for _, _, line in screen.drawn]
     assert any(">[ ] 日本語" in line for line in drawn)
-    assert any(" +日本語" in line for line in drawn)
+    assert any(x == 1 and line.startswith("+日本語") for _, x, line in screen.drawn)
 
 
 def test_queue_side_by_side_pads_and_clips_by_cells():
@@ -3687,6 +3689,7 @@ def test_queue_curses_failure_keeps_decisions(monkeypatch):
         return key
 
     monkeypatch.setattr(screen, "get_wch", read_key)
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
     monkeypatch.setattr(menu, "_USE_CURSES", True)
     monkeypatch.setattr(menu, "_with_screen", lambda run: run(screen))
     monkeypatch.setattr(menu, "close_screen", lambda: None)
@@ -3712,6 +3715,7 @@ def test_queue_curses_loss_preserves_filter_and_selection(monkeypatch, capsys):
         return key
 
     monkeypatch.setattr(screen, "get_wch", read_key)
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
     monkeypatch.setattr(menu, "_USE_CURSES", True)
     monkeypatch.setattr(menu, "_with_screen", lambda run: run(screen))
     monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: "match")
@@ -3739,6 +3743,7 @@ def test_queue_curses_loss_keeps_bulk_scope(monkeypatch, query, expected):
         return key
 
     monkeypatch.setattr(screen, "get_wch", read_key)
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
     monkeypatch.setattr(menu, "_USE_CURSES", True)
     monkeypatch.setattr(menu, "_with_screen", lambda run: run(screen))
     monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: query)
@@ -3761,6 +3766,7 @@ def test_queue_curses_loss_preserves_diff_layout(monkeypatch, capsys):
         return key
 
     monkeypatch.setattr(screen, "get_wch", read_key)
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
     monkeypatch.setattr(menu, "_USE_CURSES", True)
     monkeypatch.setattr(menu, "_with_screen", lambda run: run(screen))
     monkeypatch.setattr(menu, "close_screen", lambda: None)
@@ -3775,6 +3781,7 @@ def test_queue_curses_loss_sanitizes_diff_filename(monkeypatch, capsys):
     item = review.ReviewItem(
         "x", "first", diff=review.DiffView("old", "new", filename="bad\x1b[31m.txt")
     )
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
     monkeypatch.setattr(menu, "_USE_CURSES", True)
 
     def fail(run):
@@ -4530,3 +4537,199 @@ def test_cursor_anchored_image_helpers_are_deprecated(name):
     assert name not in vir_tui.__all__
     with pytest.raises(AttributeError):
         getattr(graphics, "no_such" + "_name")
+
+
+# --- Every match highlighted (#86, #91) and the themed review queue (#85) ---------------
+
+
+def test_match_spans_finds_every_occurrence():
+    assert menu._match_spans("foo bar FOO baz", "foo") == [(0, 3), (8, 11)]
+    assert menu._match_spans("aaaa", "aa") == [(0, 2), (2, 4)]
+    assert menu._match_spans("nope", "foo") == []
+    assert menu._match_spans("any", "") == []
+    # Length-changing casefolds map back to the original characters.
+    assert menu._match_spans("straße und straße", "STRASSE") == [(0, 6), (11, 17)]
+    # Both hits land inside one character: it is highlighted once.
+    assert menu._match_spans("aßb", "s") == [(1, 2)]
+    assert menu._match_spans("ßs", "s") == [(0, 1), (1, 2)]
+
+
+def _page_runs(monkeypatch, text, keys, query, w=80):
+    """(text, attr) runs of the pager's first content row, last frame."""
+    scr = _AttrScr([], w=w)
+    frames = []
+
+    def refresh():
+        frames.append(list(zip(scr.drawn, scr.attrs)))
+        scr.drawn.clear()
+        scr.attrs.clear()
+
+    scr.refresh = refresh
+    scr.keys = iter(["/", *keys, "q"])
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
+    monkeypatch.setattr(menu, "_SCREEN", scr)
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: query)
+    menu.tui_page("T", text)
+    bars = {menu._glyph("vline")}
+    return [(x, t, a) for (y, x, t), a in frames[-1] if y == 1 and t not in bars]
+
+
+def _marked(runs, flag):
+    return [t for _x, t, a in runs if a & flag]
+
+
+def test_pager_highlights_every_match_on_a_line(monkeypatch):
+    c = menu.curses
+    runs = _page_runs(monkeypatch, "foo bar foo baz", [], "foo")
+    assert _marked(runs, c.A_REVERSE) == ["foo", "foo"]
+    assert _marked(runs, c.A_BOLD) == ["foo", "foo"]  # the active match line
+    assert "".join(t for _x, t, _a in runs) == "foo bar foo baz"
+    runs = _page_runs(monkeypatch, "日本 straße 日本 straße", [], "STRASSE")
+    assert _marked(runs, c.A_REVERSE) == ["straße", "straße"]
+    # Runs stay contiguous in cells, wide characters included.
+    for (x, text, _a), (following, _t, _b) in itertools.pairwise(runs):
+        assert following == x + menu._cell_width(text)
+
+
+def test_pager_highlights_a_later_match_when_panned(monkeypatch):
+    c = menu.curses
+    line = "foo " + "-" * 60 + " foo " + "=" * 40
+    pan = [c.KEY_RIGHT] * 4
+    runs = _page_runs(monkeypatch, line, pan, "foo", w=60)
+    assert _marked(runs, c.A_REVERSE) == ["foo"]
+
+
+def _menu_rows(monkeypatch, labels, keys, w=80):
+    scr = _AttrScr([*keys, "\x1b", "\x1b"], h=40, w=w)
+    frames = []
+
+    def refresh():
+        frames.append(list(zip(scr.drawn, scr.attrs)))
+        scr.drawn.clear()
+        scr.attrs.clear()
+
+    scr.refresh = refresh
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
+    monkeypatch.setattr(menu, "_SCREEN", scr)
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    menu._tui_select("T", [("", labels)])
+    return frames
+
+
+def test_filtered_menu_underlines_the_match(monkeypatch):
+    c = menu.curses
+    labels = [f"Item {i}" for i in range(14)] + ["日本 straße Report", "Repair REP"]
+    frames = _menu_rows(monkeypatch, labels, list("rep"))
+    plain, filtered = frames[0], frames[3]
+    assert not [t for (_y, _x, t), a in plain if a & c.A_UNDERLINE]
+    marked = [(t, a) for (_y, _x, t), a in filtered if a & c.A_UNDERLINE]
+    assert [t for t, _a in marked] == ["Rep", "Rep", "REP"]
+    selected = c.color_pair(menu.CP_SELECTED) | c.A_BOLD | c.A_UNDERLINE
+    item = c.color_pair(menu.CP_ITEM) | c.A_UNDERLINE
+    assert [a for _t, a in marked] == [selected, item, item]
+    # Every row still meets both borders exactly.
+    rows = {}
+    for (y, x, text), _a in filtered:
+        rows.setdefault(y, []).append((x, text))
+    left = (80 - menu._TUI_BOX_W) // 2
+    framed = [r for r in rows.values() if any("Rep" in t for _x, t in r)]
+    assert len(framed) == 2
+    for row in framed:
+        inside = [(x, t) for x, t in row if left < x < left + menu._TUI_BOX_W - 1]
+        assert inside[0][0] == left + 1
+        assert sum(menu._cell_width(t) for _x, t in inside) == menu._TUI_BOX_W - 2
+    frames = _menu_rows(monkeypatch, labels, list("STRASSE"))
+    marked = [t for (_y, _x, t), a in frames[7] if a & c.A_UNDERLINE]
+    assert marked == ["straße"]
+
+
+def test_short_menu_rows_are_drawn_whole(monkeypatch):
+    frames = _menu_rows(monkeypatch, ["Report", "Repair"], [])
+    drawn = [t for (_y, _x, t), _a in frames[0]]
+    assert any(t.startswith("   Repair") and len(t) == 44 for t in drawn)
+
+
+def _queue_screens(monkeypatch, keys, items, h=12, w=80, **kw):
+    """One {(row, x): (text, attr)} dict per frame of the curses queue."""
+    scr = _AttrScr([*keys, "q"], h=h, w=w)
+    frames = []
+
+    def refresh():
+        cells = zip(scr.drawn, scr.attrs)
+        frames.append({(y, x): (t, a) for (y, x, t), a in cells})
+        scr.drawn.clear()
+        scr.attrs.clear()
+
+    scr.refresh = refresh
+    monkeypatch.setattr(menu.curses, "color_pair", lambda n: n << 8)
+    monkeypatch.setattr(menu, "_SCREEN", scr)
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    review.review_queue("Queue", items, **kw)
+    return frames
+
+
+def test_queue_uses_the_theme_pairs(monkeypatch):
+    c = menu.curses
+    items = [review.ReviewItem("x", "alpha", "plain"), review.ReviewItem("y", "beta")]
+    frame, pane = _queue_screens(monkeypatch, ["v"], items)
+    assert frame[0, 0][1] == c.color_pair(menu.CP_TITLE) | c.A_BOLD
+    assert frame[1, 0][1] == c.color_pair(menu.CP_SELECTED) | c.A_BOLD
+    assert frame[2, 0][1] == c.color_pair(menu.CP_ITEM)
+    assert frame[10, 0][1] == c.color_pair(menu.CP_HINT) | c.A_DIM
+    assert pane[1, 1] == ("plain", c.color_pair(menu.CP_ITEM))
+
+
+def test_queue_status_row_shows_position_tally_and_pane(monkeypatch):
+    items = [review.ReviewItem(c, f"row {c}", "d") for c in "vwxyz"]
+    items[1].diff = review.DiffView("a", "b")
+    keys = ["a", "j", "r", "v", "\t", "s"]
+    tops = [f[0, 0][0] for f in _queue_screens(monkeypatch, keys, items)]
+    assert tops[0].startswith(" Queue ")
+    assert tops[0].endswith("row 1/5 · a:0 r:0 d:0 p:5 ")
+    assert tops[3].endswith("row 2/5 · a:1 r:1 d:0 p:3 ")
+    assert tops[4].startswith(" [Detail] row w ")
+    assert tops[5].startswith(" [Diff: unified] row w ")
+    assert tops[6].startswith(" [Diff: side-by-side] row w ")
+    assert all(menu._cell_width(t) == 80 for t in tops)
+    # Position and tally survive a long title; tiny panes clip in cells.
+    for w in (4, 20, 40):
+        for frame in _queue_screens(
+            monkeypatch, ["v"], [review.ReviewItem("x", "日本" * 30)], w=w
+        ):
+            assert menu._cell_width(frame[0, 0][0]) == w
+            if w == 40:
+                assert frame[0, 0][0].endswith("row 1/1 · a:0 r:0 d:0 p:1 ")
+
+
+def test_queue_shows_the_filter_on_an_80_column_terminal(monkeypatch):
+    items = [review.ReviewItem(c, f"row {c}") for c in "xyz"]
+    replies = iter(["row y", "nothing"])
+    monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: next(replies))
+    frames = _queue_screens(monkeypatch, ["/", "/", "v"], items)
+    assert frames[1][10, 0][0].startswith("filter:row y · a/r/d")
+    assert "row 1/1" in frames[1][0, 0][0]
+    assert "row 0/0" in frames[2][0, 0][0]
+    assert frames[3][0, 0][0].startswith(" [Detail] ")
+
+
+def test_queue_detail_pane_keeps_document_styling(monkeypatch):
+    c = menu.curses
+    doc = richtext.html_to_document(
+        "<h2>Head</h2><p>plain <b>bold</b> <u>under</u></p>"
+        + "".join(f"<p>line {i}</p>" for i in range(20))
+    )
+    items = [review.ReviewItem("x", "alpha", doc)]
+    frames = _queue_screens(monkeypatch, ["v", "j", c.KEY_END], items)
+    base = c.color_pair(menu.CP_ITEM)
+
+    def attrs(frame):
+        return {t.strip(): a for (y, _x), (t, a) in frame.items() if 0 < y < 10}
+
+    assert attrs(frames[1])["Head"] == base | c.A_BOLD
+    assert attrs(frames[1])["bold"] == base | c.A_BOLD
+    assert attrs(frames[1])["under"] == base | c.A_UNDERLINE
+    assert attrs(frames[1])["plain"] == base
+    # Styling follows the viewport.
+    assert "Head" not in attrs(frames[2]) and "bold" in attrs(frames[2])
+    assert attrs(frames[3])["19"] == base

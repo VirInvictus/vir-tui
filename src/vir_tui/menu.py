@@ -21,7 +21,7 @@ import warnings
 from contextlib import contextmanager
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Self, TypedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 
 try:
     import curses
@@ -1364,14 +1364,22 @@ def _tui_select(
                 clean_label = _single_line(label)
                 is_sel = vi == cur
                 if is_sel:
-                    text = f" {_glyph('pointer')} {clean_label}"
+                    gutter = f" {_glyph('pointer')} "
                     attr = curses.color_pair(_CP_SELECTED) | curses.A_BOLD
                 else:
-                    text = f"   {clean_label}"
+                    gutter = "   "
                     attr = curses.color_pair(_CP_ITEM)
-                padded = _pad_cells(text, inner)
+                padded = _pad_cells(gutter + clean_label, inner)
                 _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
-                _safe_addstr(stdscr, y, bx + 1, padded, attr)
+                spans = _match_spans(clean_label, query) if query else None
+                if spans:
+                    # Underline why the row matched (#91): it composes with
+                    # both the plain and the selected row in every theme.
+                    cells = _span_cells(clean_label, spans, -_cell_width(gutter))
+                    underlined = attr | curses.A_UNDERLINE
+                    _draw_runs(stdscr, y, bx + 1, padded, cells, attr, underlined)
+                else:
+                    _safe_addstr(stdscr, y, bx + 1, padded, attr)
                 _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
                 row_map[y] = vi
             y += 1
@@ -1868,13 +1876,13 @@ def _draw_runs(
     y: int,
     cx: int,
     seg: str,
-    a: int,
-    b: int,
+    spans: Sequence[tuple[int, int]],
     attr: int,
     match_attr: int,
 ) -> None:
-    """Draw ``seg`` in plain/matched runs split at the match bounds ``a``
-    and ``b`` (viewport columns relative to the content start); matches
+    """Draw ``seg`` in plain/matched runs split at the bounds of ``spans``,
+    the sorted, non-overlapping ``(start, end)`` matches in viewport columns
+    relative to the content start (#86, see ``_span_cells``); matches
     reaching in from off-screen left or running past the right edge clip
     naturally, and a wide character straddling an edge renders whole in
     the run it starts. Runs accumulate in a list with a running cell
@@ -1882,12 +1890,15 @@ def _draw_runs(
     showed on long highlighted lines (#9). Module-level so the pager's
     per-line hot path allocates nothing."""
     pos = 0
+    si = 0
     run_chars: list[str] = []
     run_w = 0
     run_match = False
     for ch in seg:
         wch = _char_cells(ch)
-        is_match = pos + wch > a and pos < b
+        while si < len(spans) and spans[si][1] <= pos:
+            si += 1
+        is_match = si < len(spans) and pos + wch > spans[si][0]
         if run_chars and is_match != run_match:
             _safe_addstr(
                 stdscr, y, cx, "".join(run_chars), match_attr if run_match else attr
@@ -1938,29 +1949,58 @@ def _match_lines(
     return None
 
 
-def _match_span(line: str, query: str) -> tuple[int, int] | None:
-    """(start, end) code-point indexes of ``query``'s first casefold
-    occurrence in ``line``, for the pager's highlight; None when no match.
+def _match_spans(line: str, query: str) -> list[tuple[int, int]]:
+    """(start, end) code-point indexes of every non-overlapping casefold
+    occurrence of ``query`` in ``line``, for match highlighting (#86).
     Casefold can change a line's length (ß folds to "ss"), so when it does
-    the folded hit maps back through per-character folds: highlighting
-    either bailed with None or landed one short (#23). A query spanning one
+    the folded hits map back through per-character folds: highlighting
+    either bailed or landed one short (#23). A query spanning part of one
     character's multi-character fold highlights that character whole, which
-    is the honest span."""
+    is the honest span, and only once."""
     if not query:
-        return None
+        return []
     q = query.casefold()
     folded = line.casefold()
+    hits: list[int] = []
     idx = folded.find(q)
-    if idx < 0:
-        return None
-    if len(folded) == len(line):
+    while idx >= 0:
+        hits.append(idx)
+        idx = folded.find(q, idx + len(q))
+    if not hits or len(folded) == len(line):
         # Every character folded to exactly one character, so folded
         # indexes are line indexes.
-        return (idx, idx + len(q))
+        return [(i, i + len(q)) for i in hits]
+    origin = [i for i, ch in enumerate(line) for _ in ch.casefold()]
     spans: list[tuple[int, int]] = []
-    for i, ch in enumerate(line):
-        spans.extend((i, i + 1) for _ in ch.casefold())
-    return (spans[idx][0], spans[idx + len(q) - 1][1])
+    for i in hits:
+        start, end = origin[i], origin[i + len(q) - 1] + 1
+        if spans and start < spans[-1][1]:
+            # Two hits inside one character's fold share that character.
+            spans[-1] = (spans[-1][0], max(end, spans[-1][1]))
+        else:
+            spans.append((start, end))
+    return spans
+
+
+def _match_span(line: str, query: str) -> tuple[int, int] | None:
+    """The first of ``_match_spans``, or None when there is no match."""
+    spans = _match_spans(line, query)
+    return spans[0] if spans else None
+
+
+def _span_cells(
+    line: str, spans: Sequence[tuple[int, int]], origin: int
+) -> list[tuple[int, int]]:
+    """Code-point ``spans`` of ``line`` as display columns counted from
+    ``origin``, the column drawn first, for ``_draw_runs``."""
+    out: list[tuple[int, int]] = []
+    col, prev = -origin, 0
+    for start, end in spans:
+        a = col + _cell_width(line[prev:start])
+        col = a + _cell_width(line[start:end])
+        prev = end
+        out.append((a, col))
+    return out
 
 
 def _page_text(content: str) -> None:
@@ -2111,7 +2151,7 @@ def tui_page(title: str, content: str) -> None:
                     )
                     prefix = "…" if left and seg else ""
                     suffix = "…" if clipped_right and seg else ""
-                    span = _match_span(ln, query) if query else None
+                    spans = _match_spans(ln, query) if query else None
                     # When a wide character straddles doc_start, actual_start
                     # is doc_start + 1; offset the draw column and match bounds
                     # by that cell so highlights and cross-line columns stay
@@ -2126,21 +2166,18 @@ def tui_page(title: str, content: str) -> None:
                     suffix_x = cx + _cell_width(seg)
                     if prefix:
                         _safe_addstr(stdscr, i + 1, bx + 2, prefix, item_attr)
-                    if span is None:
+                    if not spans:
                         _safe_addstr(stdscr, i + 1, cx, seg, item_attr)
                     else:
                         # Draw in runs so the matched cells render reversed;
                         # a wide character straddling the match edge renders
-                        # whole in the run it starts. `a`/`b` are match
-                        # bounds in viewport columns relative to actual_start;
+                        # whole in the run it starts. Match bounds are
+                        # viewport columns relative to actual_start;
                         # matches reaching in from off-screen left or running
                         # past the right edge clip naturally. Runs accumulate
                         # in a list with a running cell width: per-character
                         # concatenation plus a width rescan per flush showed on
                         # long highlighted lines (#9).
-                        mstart, mend = span
-                        a = _cell_width(ln[:mstart]) - actual_start
-                        b = a + _cell_width(ln[mstart:mend])
                         # Distinguish the active search match line with A_BOLD
                         # so pressing n/N inside a clamped final viewport gives
                         # immediate visual feedback (#46).
@@ -2152,8 +2189,7 @@ def tui_page(title: str, content: str) -> None:
                             i + 1,
                             cx,
                             seg,
-                            a,
-                            b,
+                            _span_cells(ln, spans, actual_start),
                             item_attr,
                             hl_attr,
                         )
