@@ -1,3 +1,21 @@
+# 2.18.0 (2026-12-31): Make the hints in menus and the pager clickable
+
+First part of full mouse control (#65). Prompts and the review queue follow.
+
+- **Clickable hints**: the key hints on the bottom row of a menu or the pager
+  are buttons. Clicking `q Quit` or `/ Search` does what the key does. A host's
+  own hints work too when they start with a key's name.
+- **Pager hints**: they now include `PgUp/PgDn`. During a search the match,
+  search and close hints come first, because the position used to push `q/Esc
+  Close` off an 80-column screen.
+- **Slow clicks**: holding the button a little longer used to do nothing. A
+  press and release on the same spot now always counts as a click.
+- **`VIR_TUI_MOUSE=0`** or `configure_mouse(enabled=False)` turns the mouse off
+  and leaves text selection to the terminal.
+- **For hosts that draw their own widgets**: `HitMap`, `MouseEvent` and
+  `read_mouse()` are public.
+- **Tests**: 341 pass on Linux, including real mouse input through a terminal.
+
 # 2.17.0 (2026-12-31): Theme the review queue and highlight every match
 
 - **Review queue colors (#85)**: `review_queue` now follows the theme, so

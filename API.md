@@ -61,6 +61,27 @@ Opt-in additive surface for formatted cards (#56); everything builds on the untr
 - **`panel_lines(title, *, subtitle=None, body=None, metadata=(), width=46, ansi=None)`**: the framed card: caller-supplied title (inline on the top rail when it fits, centered row otherwise), optional subtitle, optional body Document, and optional `(key, value)` metadata rows; frame glyphs follow `configure_theme`; body, subtitles and metadata wrap inside the frame (minimum width 5), and rows pad by visible cells before styling so styling never distorts geometry. Narrow list and quote prefixes yield space to their text; an individual glyph wider than the available body cells is clipped.
 - **`print_panel(...)`**: prints `panel_lines` to stdout, like `box_menu` does for menus.
 
+## Mouse (`vir_tui.mouse`, #65)
+
+In menus and the pager, a click on a hint such as `q Quit` does what the key does. This includes a host's own `hints`, when a hint starts with a key's name (`↑↓`, `←→`, `PgUp/PgDn`, `⏎`, `⌫`, `Esc`, `q`, `q/Esc`, `/`, `n/N`, `g/G`) and is set apart by two spaces: `"↑↓ Navigate  ⏎ Select  Esc Back"`. While the mouse is on, most terminals select text with Shift held.
+
+- **`configure_mouse(*, enabled)`**: turns mouse input on (the default) or off for this process, at once if a session is open. `VIR_TUI_MOUSE=0` or `1` overrides the host. Raises `TypeError` for anything but a bool.
+- **`read_mouse()`**: the `MouseEvent` behind a `curses.KEY_MOUSE` key, or `None`. Call it once for each `KEY_MOUSE`.
+- **`MouseEvent`**: `y`, `x`, `action` (`"press"`, `"release"`, `"click"`, `"double"`, `"wheel_up"`, `"wheel_down"`), `button` (1 to 3, or 0 for the wheel), `shift`, `ctrl`, `alt`, and `activates`, which is true for a click or double-click of button 1. A third quick click also reports `"double"`.
+- **`HitMap(height, width)`**: `add(y, x, height, width, action)` maps a rectangle to any value, and `at(y, x)` returns the value under a cell or `None`. Regions clip to the screen and the last one added wins. Make a new map on every draw.
+
+```python
+hits = vir_tui.HitMap(*screen.getmaxyx())
+for row, book in enumerate(books):
+    vir_tui.safe_addstr(screen, row, 0, book, 0)
+    hits.add(row, 0, 1, len(book), row)
+screen.refresh()
+key = screen.get_wch()
+if key == curses.KEY_MOUSE and (event := vir_tui.read_mouse()):
+    if event.activates and (row := hits.at(event.y, event.x)) is not None:
+        chosen = row
+```
+
 ## Image placement (`vir_tui.graphics`, #59)
 
 Optional, opt-in, and conservative: one backend (the Kitty graphics protocol), host-provided trusted payloads, and every unavailable state a quiet fallback. vir-tui never fetches, reads files, decodes, or converts: the host supplies ready bytes.

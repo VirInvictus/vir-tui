@@ -13,12 +13,14 @@ import bisect
 import io
 import math
 import os
+import re
 import subprocess
 import sys
 import time
 import traceback
 import warnings
 from contextlib import contextmanager
+from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Self, TypedDict
 from collections.abc import Callable, Iterator, Sequence
@@ -40,7 +42,7 @@ elif HAVE_CURSES:
     # comes from PEP 649 deferring annotation evaluation, not from quoting.
     from curses import window as _CursesWindow
 
-from . import core
+from . import core, mouse
 from .core import _caret_picture, _sanitize_controls, tqdm
 
 # =====================================
@@ -809,9 +811,68 @@ def _enable_mouse() -> None:
     mousemask is a global (curses) setting, so there is nothing to point at
     a specific screen."""
     try:
-        curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        curses.mousemask(curses.ALL_MOUSE_EVENTS if mouse._mouse_wanted() else 0)
     except curses.error:
         pass
+
+
+# What a click on a hint sends: the key it names, through the same dispatch
+# the keyboard uses (#65). A name with two halves is two buttons.
+_HINT_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
+    "↑↓": (("↑", "KEY_UP"), ("↓", "KEY_DOWN")),
+    "←→": (("←", "KEY_LEFT"), ("→", "KEY_RIGHT")),
+    "PgUp/PgDn": (("PgUp/", "KEY_PPAGE"), ("PgDn", "KEY_NPAGE")),
+    "n/N": (("n/", "n"), ("N", "N")),
+    "g/G": (("g/", "g"), ("G", "G")),
+    "/": (("/", "/"),),
+    "⏎": (("⏎", "\n"),),
+    "⌫": (("⌫", "KEY_BACKSPACE"),),
+    "Esc": (("Esc", "\x1b"),),
+    "q": (("q", "q"),),
+    "q/Esc": (("q/Esc", "q"),),
+}
+
+# One hint: words joined by single spaces.
+_HINT_RE = re.compile(r"\S+(?: \S+)*")
+
+
+@dataclass(frozen=True)
+class _KeyPress:
+    """A clickable region that stands for a key."""
+
+    key: str | int
+
+
+def _map_hints(
+    hits: mouse.HitMap[Any], y: int, x: int, text: str, start: int = 0
+) -> None:
+    """Make the hints in ``text``, drawn at ``(y, x)``, clickable. A hint is
+    a run of text between double spaces that starts with a key's name;
+    anything else is inert, and so is everything before ``start``, where
+    typed text may sit."""
+    for match in _HINT_RE.finditer(text, start):
+        hint = match.group()
+        parts = _HINT_KEYS.get(hint.split(" ", 1)[0], ())
+        pos = match.start()
+        for i, (part, name) in enumerate(parts):
+            # The last half also carries the label.
+            end = match.end() if i == len(parts) - 1 else pos + len(part)
+            hits.add(
+                y,
+                x + _cell_width(text[:pos]),
+                1,
+                _cell_width(text[pos:end]),
+                _KeyPress(getattr(curses, name) if name[:4] == "KEY_" else name),
+            )
+            pos = end
+
+
+def _next_key(stdscr: _CursesWindow) -> str | int:
+    """The next key. Anything but the mouse cancels a half-finished click."""
+    key = stdscr.get_wch()
+    if key != curses.KEY_MOUSE:
+        mouse._forget_press()
+    return key
 
 
 _FILTER_MIN_ITEMS = 15
@@ -1265,14 +1326,14 @@ def _tui_select(
         query: str,
         first_row: int,
         plan: list[tuple[str, Any]],
-    ) -> tuple[dict[int, int], int, int]:
-        """Draw the (possibly narrowed, possibly windowed) menu; returns
-        {screen row: visible index} for mouse hit-testing, the first rendered
+    ) -> tuple[mouse.HitMap[int | _KeyPress], int, int]:
+        """Draw the (possibly narrowed, possibly windowed) menu; returns the
+        regions a click can hit (visible indexes and keys), the first rendered
         plan row, and the visible viewport height ``shown`` so the caller keeps
         the viewport anchored and steps PageUp/PageDown cleanly (#50)."""
-        row_map: dict[int, int] = {}
         stdscr.erase()
         h, w = stdscr.getmaxyx()
+        hits: mouse.HitMap[int | _KeyPress] = mouse.HitMap(h, w)
         # Narrow panes: the frame fits the terminal instead of clipping
         # (#26); a normal terminal keeps the fixed 46-column layout byte
         # for byte.
@@ -1381,16 +1442,19 @@ def _tui_select(
                 else:
                     _safe_addstr(stdscr, y, bx + 1, padded, attr)
                 _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
-                row_map[y] = vi
+                # The box, not the whole screen row: a click beside the
+                # centered box is not a click on the item (#24).
+                hits.add(y, bx, 1, box_w, vi)
             y += 1
 
         _hborder(stdscr, y, bx, inner, _glyph("bl"), _glyph("hline"), _glyph("br"), fa)
         y += 2
 
+        typed = 0
         if filter_on and query:
-            hints_line = (
-                f"/{query}  {len(visible)}/{len(flat)}  ⌫ Edit  Esc Clear  ⏎ Select"
-            )
+            hints_line = f"/{query}  {len(visible)}/{len(flat)}  "
+            typed = len(hints_line)
+            hints_line += "⌫ Edit  Esc Clear  ⏎ Select"
         elif filter_on:
             hints_line = f"{hints}  type to filter"
         else:
@@ -1405,16 +1469,13 @@ def _tui_select(
         # the tail keys; that beats an unreadable screen.
         hints_w = min(_cell_width(hints_line), w)
         hx = max(0, (w - hints_w) // 2)
-        _safe_addstr(
-            stdscr,
-            y,
-            hx,
-            _fit_cells(hints_line, hints_w),
-            curses.color_pair(_CP_HINT) | curses.A_DIM,
-        )
+        hints_line = _fit_cells(hints_line, hints_w)
+        hint_attr = curses.color_pair(_CP_HINT) | curses.A_DIM
+        _safe_addstr(stdscr, y, hx, hints_line, hint_attr)
+        _map_hints(hits, y, hx, hints_line, typed)
 
         stdscr.refresh()
-        return row_map, first_row, shown
+        return hits, first_row, shown
 
     def _run(stdscr: _CursesWindow) -> tuple[int, int] | None:
         _curs_set(0)
@@ -1429,41 +1490,28 @@ def _tui_select(
         visible = _filter_visible(flat, query)
         plan = _build_plan(visible)
         while True:
-            row_map, first_row, shown = _draw(
-                stdscr, cur, visible, query, first_row, plan
-            )
+            hits, first_row, shown = _draw(stdscr, cur, visible, query, first_row, plan)
             page = max(1, shown)
-            key = stdscr.get_wch()
+            key = _next_key(stdscr)
             if key == curses.KEY_MOUSE:
-                try:
-                    _mid, mx, my, _z, bstate = curses.getmouse()
-                except curses.error:
+                event = mouse.read_mouse()
+                if event is None:
                     continue
-                hit = row_map.get(my)
-                # The wheel works anywhere on screen (the pager's does):
-                # only clicks need to land on an item row (#8), and inside
-                # the box — row_map is keyed by row alone, so a same-row
-                # click beside the centered box used to select or move the
-                # selection (#24). Same width rule as the draw: on a narrow
-                # pane the frame fits the terminal (#26).
-                _w_now = stdscr.getmaxyx()[1]
-                _box_w = min(BOX_W, _w_now)
-                _bx = max(0, (_w_now - _box_w) // 2)
-                in_box = _bx <= mx < _bx + _box_w
-                if bstate & curses.BUTTON4_PRESSED:
-                    if visible:
+                hit = hits.at(event.y, event.x)
+                if event.activates and isinstance(hit, _KeyPress):
+                    key = hit.key  # dispatched below, like the key itself
+                else:
+                    # The wheel works anywhere on screen (the pager's does):
+                    # only clicks need to land on an item (#8).
+                    if event.action == "wheel_up" and visible:
                         cur = (cur - 1) % len(visible)
-                elif bstate & curses.BUTTON5_PRESSED:
-                    if visible:
+                    elif event.action == "wheel_down" and visible:
                         cur = (cur + 1) % len(visible)
-                elif (
-                    bstate & curses.BUTTON1_DOUBLE_CLICKED
-                    and hit is not None
-                    and in_box
-                ):
-                    return visible[hit][:2]
-                elif bstate & curses.BUTTON1_CLICKED and hit is not None and in_box:
-                    cur = hit
+                    elif event.activates and isinstance(hit, int):
+                        if event.action == "double":
+                            return visible[hit][:2]
+                        cur = hit
+                    continue
             # Guard discipline: on filter-capable menus the printable letters
             # j/k belong to the filter, because the documented contract is
             # "printable characters type a filter" and dispatching them to
@@ -1471,7 +1519,7 @@ def _tui_select(
             # filtered "azz". The arrow keys carry navigation on every menu;
             # below the threshold j/k keep their classic meaning. q/Q stay
             # reserved for quit while no query is armed (their own guard).
-            elif key == curses.KEY_UP or (key == "k" and not filter_on):
+            if key == curses.KEY_UP or (key == "k" and not filter_on):
                 if visible:
                     cur = (cur - 1) % len(visible)
             elif key == curses.KEY_DOWN or (key == "j" and not filter_on):
@@ -2099,8 +2147,10 @@ def tui_page(title: str, content: str) -> None:
             )
 
             hints = (
-                "↑↓ Scroll  ←→ Pan  / Search  n/N Match  g/G Top/Bottom  q/Esc Close"
+                "↑↓ Scroll  PgUp/PgDn  ←→ Pan  / Search  n/N Match  "
+                "g/G Top/Bottom  q/Esc Close"
             )
+            typed = 0
             if query:
                 match_word = "match" if match_count == 1 else "matches"
                 if match_cur is not None and matched_lines:
@@ -2113,7 +2163,13 @@ def tui_page(title: str, content: str) -> None:
                     position = (
                         f"line {top + 1}/{len(lines)} · {match_count} {match_word}"
                     )
-                hints = position + "  " + hints
+                # The search keys and the way out come first, or the position
+                # pushes them off an 80-column terminal.
+                hints = (
+                    f"{position}  n/N Match  / Search  q/Esc Close  ↑↓ Scroll  "
+                    "PgUp/PgDn  ←→ Pan  g/G Top/Bottom"
+                )
+                typed = len(position)
             # Narrow panes: truncate deterministically before the bottom-right
             # corner cell (h-1, w-1) so hints never overflow or drop on
             # curses.error; normal widths stay byte-identical (#36).
@@ -2121,13 +2177,11 @@ def tui_page(title: str, content: str) -> None:
                 hints_draw = _fit_cells(hints, max(0, w - 1))
             else:
                 hints_draw = hints
-            _safe_addstr(
-                stdscr,
-                h - 1,
-                max(0, (w - _cell_width(hints_draw)) // 2),
-                hints_draw,
-                curses.color_pair(_CP_HINT) | curses.A_DIM,
-            )
+            hints_x = max(0, (w - _cell_width(hints_draw)) // 2)
+            hint_attr = curses.color_pair(_CP_HINT) | curses.A_DIM
+            _safe_addstr(stdscr, h - 1, hints_x, hints_draw, hint_attr)
+            hits: mouse.HitMap[_KeyPress] = mouse.HitMap(h, w)
+            _map_hints(hits, h - 1, hints_x, hints_draw, typed)
 
             for i in range(max_lines):
                 _safe_addstr(stdscr, i + 1, bx, _glyph("vline"), fa)
@@ -2199,7 +2253,18 @@ def tui_page(title: str, content: str) -> None:
 
             stdscr.refresh()
 
-            key = stdscr.get_wch()
+            key = _next_key(stdscr)
+            if key == curses.KEY_MOUSE:
+                event = mouse.read_mouse()
+                if event is None:
+                    continue
+                hit = hits.at(event.y, event.x)
+                if event.activates and hit is not None:
+                    key = hit.key  # dispatched below, like the key itself
+                elif event.action == "wheel_up":
+                    top = max(0, top - 3)
+                elif event.action == "wheel_down":
+                    top = min(last_top, top + 3)
             if key in (curses.KEY_UP, "k"):
                 top = max(0, top - 1)
             elif key in (curses.KEY_DOWN, "j"):
@@ -2254,15 +2319,6 @@ def tui_page(title: str, content: str) -> None:
                 if hit is not None:
                     match_cur = hit
                     top = hit
-            elif key == curses.KEY_MOUSE:
-                try:
-                    _mid, _mx, _my, _z, bstate = curses.getmouse()
-                except curses.error:
-                    bstate = 0
-                if bstate & curses.BUTTON4_PRESSED:
-                    top = max(0, top - 3)
-                elif bstate & curses.BUTTON5_PRESSED:
-                    top = min(last_top, top + 3)
             elif key in ("q", "Q", 27, "\x1b", curses.KEY_ENTER, 10, 13, "\n", "\r"):
                 break
             elif key == curses.KEY_RESIZE:

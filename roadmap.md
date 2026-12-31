@@ -99,12 +99,16 @@ history); the living part is Open / parked below.
   the theme and shows position, tally and open pane, #86 every pager match
   highlighted, and #91 filter matches underlined in menus.
 
+- **2.18.0 (2026-12-31)**: #65 slice 1, the `mouse` module, its off switch, and
+  clickable hints in menus and the pager.
+
 ## Open / parked
 
 Open bugs live in the GitHub issue tracker. Reopened feature work:
 
-- [ ] **#65** mouse control for every interactive widget (shared hit
-      testing, clickable controls in the pager, review queue, and prompts).
+- [ ] **#65** mouse control for every interactive widget. Shipped: hit
+      testing, menus and the pager (2.18.0). Next: prompts and notices, then
+      the review queue. Dragging, hover and scrollbars are out.
 
 ### Consumer Updates
 

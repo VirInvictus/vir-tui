@@ -1,13 +1,16 @@
 import base64
 import builtins
+import fcntl
 import itertools
 import os
 import pty
 import re
 import select
 import signal
+import struct
 import subprocess
 import sys
+import termios
 import time
 
 from vir_tui import core, menu, review, richtext
@@ -2366,7 +2369,7 @@ def test_flash_and_pager_hints_truncate_in_narrow_pane(monkeypatch, one_shot_scr
     menu.tui_page("T", "hello")
     hints = [t for y, _x, t in one_shot_screen.drawn if y == 23]
     assert hints == [
-        "↑↓ Scroll  ←→ Pan  / Search  n/N Match  g/G Top/Bottom  q/Esc Close"
+        "↑↓ Scroll  PgUp/PgDn  ←→ Pan  / Search  n/N Match  g/G Top/Bottom  q/Esc Close"
     ]
 
 
@@ -2473,7 +2476,7 @@ def test_package_all_exports_public_surface_and_hides_internals():
     exported = set(vir_tui.__all__)
     # Both directions: a public name imported at the top level but missing
     # from __all__ breaks typed re-exports (#81).
-    submodules = {"core", "menu", "graphics", "richtext", "review"}
+    submodules = {"core", "menu", "graphics", "mouse", "richtext", "review"}
     bound = {name for name in vars(vir_tui) if not name.startswith("_")}
     assert bound - submodules - {"warnings", "Any"} == exported
     assert "warnings" not in exported
@@ -4733,3 +4736,351 @@ def test_queue_detail_pane_keeps_document_styling(monkeypatch):
     # Styling follows the viewport.
     assert "Head" not in attrs(frames[2]) and "bold" in attrs(frames[2])
     assert attrs(frames[3])["19"] == base
+
+
+# --- Mouse control (#65) -----------------------------------------------------------------
+
+
+def test_hit_map_clips_and_resolves_overlaps():
+    hits = vir_tui.HitMap(10, 20)
+    hits.add(2, 5, 2, 4, "box")
+    hits.add(3, 6, 1, 1, "button")
+    assert [hits.at(y, 5) for y in (1, 2, 3, 4)] == [None, "box", "box", None]
+    assert [hits.at(2, x) for x in (4, 5, 8, 9)] == [None, "box", "box", None]
+    assert hits.at(3, 6) == "button"  # the last region added wins
+    hits.add(-3, -3, 5, 5, "corner")
+    assert hits.at(0, 0) == hits.at(1, 1) == "corner" and hits.at(-1, -1) is None
+    hits.add(9, 18, 50, 50, "edge")
+    assert hits.at(9, 19) == "edge"
+    assert hits.at(10, 19) is None and hits.at(9, 20) is None
+    hits.add(5, 0, 0, 5, "empty")
+    hits.add(30, 30, 2, 2, "outside")
+    assert hits.at(5, 0) is None and hits.at(30, 30) is None
+
+
+def _feed_mouse(monkeypatch, events):
+    """Script curses.getmouse with (y, x, names) events."""
+    c = menu.curses
+
+    def state(names):
+        return sum(getattr(c, name) for name in names.split())
+
+    replies = iter([(0, x, y, 0, state(names)) for y, x, names in events])
+    monkeypatch.setattr(c, "getmouse", lambda: next(replies))
+
+
+def test_read_mouse_describes_each_event(monkeypatch):
+    monkeypatch.setattr(vir_tui.mouse, "_pressed", None)
+    names = [
+        ("BUTTON1_CLICKED", "click", 1),
+        ("BUTTON1_DOUBLE_CLICKED", "double", 1),
+        ("BUTTON1_TRIPLE_CLICKED", "double", 1),
+        ("BUTTON3_CLICKED", "click", 3),
+        ("BUTTON2_PRESSED", "press", 2),
+        ("BUTTON3_RELEASED", "release", 3),
+        ("BUTTON4_PRESSED", "wheel_up", 0),
+        ("BUTTON5_PRESSED", "wheel_down", 0),
+    ]
+    _feed_mouse(monkeypatch, [(4, 7, name) for name, _a, _b in names])
+    for _name, action, button in names:
+        event = vir_tui.read_mouse()
+        assert (event.y, event.x) == (4, 7)
+        assert (event.action, event.button) == (action, button)
+        assert event.activates == (button == 1)
+    _feed_mouse(monkeypatch, [(0, 0, "BUTTON1_CLICKED BUTTON_CTRL BUTTON_ALT")])
+    event = vir_tui.read_mouse()
+    assert event.ctrl and event.alt and not event.shift
+
+    # Unknown and missing events are None, never an exception.
+    _feed_mouse(monkeypatch, [(0, 0, "")])
+    assert vir_tui.read_mouse() is None
+
+    def nothing():
+        raise menu.curses.error("no event")
+
+    monkeypatch.setattr(menu.curses, "getmouse", nothing)
+    assert vir_tui.read_mouse() is None
+
+
+def test_slow_click_counts_only_on_one_cell(monkeypatch):
+    down, up = "BUTTON1_PRESSED", "BUTTON1_RELEASED"
+
+    def actions(*events):
+        _feed_mouse(monkeypatch, events)
+        return [vir_tui.read_mouse().action for _ in events]
+
+    monkeypatch.setattr(vir_tui.mouse, "_pressed", None)
+    assert actions((2, 3, down), (2, 3, up)) == ["press", "click"]
+    assert actions((2, 3, down), (2, 4, up)) == ["press", "release"]
+    assert actions((2, 3, up)) == ["release"]
+    assert actions((2, 3, down), (2, 3, "BUTTON4_PRESSED"), (2, 3, up)) == [
+        "press",
+        "wheel_up",
+        "release",
+    ]
+    # A key in between may have redrawn the screen under the pointer.
+    actions((2, 3, down))
+    menu._next_key(_FakeScr(["j"]))
+    assert actions((2, 3, up)) == ["release"]
+
+
+@pytest.mark.parametrize(
+    "env, host, wanted",
+    [
+        (None, True, True),
+        (None, False, False),
+        ("0", True, False),
+        ("off", True, False),
+        ("1", False, True),
+        ("", False, False),
+        ("maybe", True, True),
+    ],
+)
+def test_mouse_switch(monkeypatch, env, host, wanted):
+    masks = []
+    monkeypatch.setattr(menu.curses, "mousemask", masks.append)
+    monkeypatch.setattr(vir_tui.mouse, "_enabled", True)
+    monkeypatch.setattr(menu, "_SCREEN", _FakeScr([]))
+    if env is None:
+        monkeypatch.delenv("VIR_TUI_MOUSE", raising=False)
+    else:
+        monkeypatch.setenv("VIR_TUI_MOUSE", env)
+    vir_tui.configure_mouse(enabled=host)  # applies to the open session
+    assert masks == [menu.curses.ALL_MOUSE_EVENTS if wanted else 0]
+    for bad in (1, "yes", None):
+        with pytest.raises(TypeError):
+            vir_tui.configure_mouse(enabled=bad)
+
+
+def _click(text, nth=0, action="BUTTON1_CLICKED", offset=0):
+    """A scripted click on the ``nth`` place ``text`` is drawn."""
+    return (text, nth, action, offset)
+
+
+def _run_with_clicks(monkeypatch, run, steps, h=24, w=80):
+    """Drive a widget with keys and ``_click`` steps, each aimed at the frame
+    that is on the screen when it is read. Returns (result, frames)."""
+    c = menu.curses
+    scr = _FakeScr([], h=h, w=w)
+    frames = []
+    pending = []
+
+    def refresh():
+        frames.append(list(scr.drawn))
+        scr.drawn.clear()
+
+    def get_wch():
+        step = steps.pop(0)
+        if not isinstance(step, tuple):
+            return step
+        text, nth, action, offset = step
+        if isinstance(text, int):
+            pending.append((text, nth, action))
+            return c.KEY_MOUSE
+        spots = [
+            (y, x + menu._cell_width(row[: match.start()]) + offset)
+            for y, x, row in frames[-1]
+            for match in re.finditer(re.escape(text), row)
+        ]
+        pending.append((*spots[nth], action))
+        return c.KEY_MOUSE
+
+    def getmouse():
+        y, x, action = pending.pop(0)
+        return (0, x, y, 0, getattr(c, action))
+
+    scr.refresh, scr.get_wch = refresh, get_wch
+    monkeypatch.setattr(vir_tui.mouse, "_pressed", None)
+    monkeypatch.setattr(c, "getmouse", getmouse)
+    monkeypatch.setattr(c, "color_pair", lambda n: n << 8)
+    monkeypatch.setattr(menu, "_SCREEN", scr)
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    result = run()
+    assert not steps
+    return result, frames
+
+
+def _pick(labels, **kw):
+    return lambda: menu.tui_select("T", [("", labels)], **kw)
+
+
+@pytest.mark.parametrize(
+    "steps, expected",
+    [
+        ([_click("↓"), _click("⏎ Select")], (0, 1)),
+        ([_click("↓"), _click("↓"), _click("↑"), "\r"], (0, 1)),
+        ([_click("Two"), _click("Select")], (0, 1)),
+        ([_click("Three", action="BUTTON1_DOUBLE_CLICKED")], (0, 2)),
+        ([_click("q Quit")], None),
+        # Slow presses count; other buttons and the gaps do nothing.
+        ([_click("q", 0, "BUTTON1_PRESSED"), _click("q", 0, "BUTTON1_RELEASED")], None),
+        ([_click("q Quit", action="BUTTON3_CLICKED"), "\r"], (0, 0)),
+        ([_click("  q", 0), _click("Two", offset=60), "\r"], (0, 0)),
+    ],
+)
+def test_menu_hints_and_rows_are_clickable(monkeypatch, steps, expected):
+    run = _pick(["One", "Two", "Three"])
+    assert _run_with_clicks(monkeypatch, run, list(steps))[0] == expected
+
+
+def test_menu_host_hints_are_clickable(monkeypatch):
+    run = _pick(["One"], hints="↑↓ Navigate  ⏎ Select  Esc Back  Quit later")
+    assert _run_with_clicks(monkeypatch, run, [_click("Back")])[0] is None
+    steps = [_click("Quit later"), "\r"]
+    assert _run_with_clicks(monkeypatch, run, steps)[0] == (0, 0)
+
+
+def test_filtered_menu_click_keeps_the_original_item(monkeypatch):
+    labels = [f"Item {i}" for i in range(18)]
+    steps = [*"17", _click("Item ", action="BUTTON1_DOUBLE_CLICKED")]
+    assert _run_with_clicks(monkeypatch, _pick(labels), steps)[0] == (0, 17)
+    # Clear and edit are buttons; the typed text before them is not.
+    steps = [*"17", _click("⌫ Edit"), _click("Esc Clear"), "\r"]
+    _result, frames = _run_with_clicks(monkeypatch, _pick(labels), steps)
+    text = ["\n".join(t for _y, _x, t in frame) for frame in frames]
+    assert "/1 " in text[3] and "type to filter" in text[4]
+    labels = [f"a  q {i}" for i in range(18)]
+    steps = [*"a  q 1", _click("/a  q", offset=4), "\r"]
+    assert _run_with_clicks(monkeypatch, _pick(labels), steps)[0] == (0, 1)
+
+
+def test_pager_hints_are_clickable(monkeypatch):
+    text = "\n".join(f"Line {i:02d} {'x' * 90}" for i in range(80))
+    monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: "Line 5")
+
+    steps = [
+        _click("→ Pan"),
+        _click("←"),
+        _click("↓ Scroll"),
+        _click("PgDn"),
+        _click("PgUp/"),
+        _click("G Top"),
+        _click("g/"),
+        _click("/ Search"),
+        _click("N Match"),
+        _click("n/"),
+        _click("q/Esc Close"),
+    ]
+    run = lambda: menu.tui_page("T", text)
+    _result, frames = _run_with_clicks(monkeypatch, run, steps)
+    flat = ["\n".join(t for _y, _x, t in frame) for frame in frames]
+    assert "Line 00" not in flat[1]  # panned right, then back
+    tops = [min(map(int, re.findall(r"Line (\d\d) x", f)), default=None) for f in flat]
+    assert tops[2:8] == [0, 1, 22, 1, 59, 0]
+    # Search lands on the first match; N wraps back to the last, n forward.
+    assert "1/10 matches" in flat[8]
+    assert "10/10 matches" in flat[9] and "1/10 matches" in flat[10]
+    # The way out stays on an 80-column screen while searching.
+    assert all("q/Esc Close" in frame for frame in flat)
+
+
+def test_pager_wheel_and_stray_clicks(monkeypatch):
+    text = "\n".join(f"Line {i:02d}" for i in range(80))
+    steps = [
+        (5, 40, "BUTTON5_PRESSED", 0),
+        (23, 10, "BUTTON5_PRESSED", 0),
+        (5, 40, "BUTTON1_CLICKED", 0),
+        (0, 0, "BUTTON1_DOUBLE_CLICKED", 0),
+        (5, 40, "BUTTON4_PRESSED", 0),
+        "q",
+    ]
+    run = lambda: menu.tui_page("T", text)
+    _result, frames = _run_with_clicks(monkeypatch, run, steps)
+    tops = [
+        min(int(n) for n in re.findall(r"Line (\d\d)", str(frame))) for frame in frames
+    ]
+    assert tops == [0, 3, 6, 6, 6, 3]
+
+
+def test_clipped_hints_never_map_past_the_screen(monkeypatch):
+    for w in range(1, 90):
+        hits = vir_tui.HitMap(1, w)
+        text = menu._fit_cells("日本 x  q/Esc Close  n/N Match", w)
+        menu._map_hints(hits, 0, 0, text)
+        spots = [x for x in range(-2, 95) if hits.at(0, x)]
+        assert all(x < min(w, menu._cell_width(text)) for x in spots)
+        if w >= 90:
+            assert spots[0] == menu._cell_width("日本 x  ")
+
+
+def _click_child(code, clicks, keys=b"", term="xterm-256color", **env):
+    """Run ``code`` on a PTY, click SGR cells once it draws, then send
+    ``keys``. Returns (its stderr, everything it wrote to the terminal)."""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=slave,
+        stdout=slave,
+        stderr=subprocess.PIPE,
+        env=dict(_child_env(), TERM=term, **env),
+    )
+    os.close(slave)
+    stream = b""
+
+    def drain(quiet):
+        nonlocal stream
+        while select.select([master], [], [], quiet)[0]:
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                return
+            if not data:
+                return
+            stream += data
+
+    try:
+        assert select.select([master], [], [], 20)[0], "the widget never drew"
+        drain(0.3)
+        for y, x, times in clicks:
+            for _ in range(times):
+                os.write(master, f"\x1b[<0;{x + 1};{y + 1}M".encode())
+                os.write(master, f"\x1b[<0;{x + 1};{y + 1}m".encode())
+            drain(0.4)
+        os.write(master, keys)
+        _out, err = proc.communicate(timeout=20)
+        drain(0.1)
+        return err.decode(), stream
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        os.close(master)
+
+
+_MENU_CHILD = (
+    "import sys, vir_tui\n"
+    "got = vir_tui.tui_select('T', [('', ['One', 'Two', 'Three'])])\n"
+    "sys.stderr.write(repr(got))\n"
+)
+
+
+def _find_on_screen(run, text):
+    """Where ``text`` lands on an 80x24 screen, from the drawing code."""
+    with pytest.MonkeyPatch.context() as patch:
+        _result, frames = _run_with_clicks(patch, run, ["q"])
+    y, x, row = next(d for d in frames[0] if text in d[2])
+    return y, x + menu._cell_width(row[: row.index(text)])
+
+
+def test_pty_mouse_drives_a_real_menu():
+    if not menu.HAVE_CURSES:
+        pytest.skip("curses unavailable")
+    run = _pick(["One", "Two", "Three"])
+    two = _find_on_screen(run, "Two")
+    select_hint = _find_on_screen(run, "⏎ Select")
+    err, stream = _click_child(_MENU_CHILD, [(*two, 1), (*select_hint, 1)])
+    assert err == "(0, 1)"
+    # Mouse reporting is switched on, and off again on the way out.
+    modes = re.findall(rb"\x1b\[\?[0-9;]*1000([hl])", stream)
+    assert b"h" in modes and modes[-1] == b"l"
+    err, _stream = _click_child(_MENU_CHILD, [(*_find_on_screen(run, "Three"), 2)])
+    assert err == "(0, 2)"
+
+
+def test_pty_mouse_switched_off_is_never_requested():
+    if not menu.HAVE_CURSES:
+        pytest.skip("curses unavailable")
+    err, stream = _click_child(_MENU_CHILD, [], keys=b"q", VIR_TUI_MOUSE="0")
+    assert err == "None"
+    assert not re.search(rb"\?[0-9;]*1000h", stream) and b"One" in stream

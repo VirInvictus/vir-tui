@@ -63,6 +63,12 @@ from .graphics import (
     place_image_block,
     transmit_image_placeholders,
 )
+from .mouse import (
+    HitMap,
+    MouseEvent,
+    configure_mouse,
+    read_mouse,
+)
 from .richtext import (
     Document,
     Heading,
@@ -98,7 +104,9 @@ __all__ = [
     "DiffView",
     "Document",
     "Heading",
+    "HitMap",
     "ListItem",
+    "MouseEvent",
     "Paragraph",
     "ProgressBox",
     "Quote",
@@ -115,6 +123,7 @@ __all__ = [
     "close_screen",
     "color",
     "configure_images",
+    "configure_mouse",
     "configure_theme",
     "confirm",
     "delete_all_images",
@@ -145,6 +154,7 @@ __all__ = [
     "prompt_int",
     "prompt_out",
     "prompt_path",
+    "read_mouse",
     "render_document",
     "reset_terminal",
     "review_queue",
