@@ -41,7 +41,7 @@ elif HAVE_CURSES:
     from curses import window as _CursesWindow
 
 from . import core
-from .core import _sanitize_controls, tqdm
+from .core import _caret_picture, _sanitize_controls, tqdm
 
 # =====================================
 # Session lifecycle
@@ -266,7 +266,7 @@ def _prompt_str(label: str, default: str | None) -> str | None:
         return _tui_prompt_str(label, default)
     display = default if default else ""
     try:
-        raw = input(f"  {label} [{display}]: ").strip()
+        raw = input(f"  {_single_line(label)} [{_field_text(display)}]: ").strip()
     except EOFError, KeyboardInterrupt:
         print()
         return None
@@ -401,7 +401,7 @@ def notify(msg: str) -> None:
     if _USE_CURSES:
         tui_page("Notice", msg)
     else:
-        print(f"  {msg}")
+        print(f"  {_sanitize_controls(msg)}")
 
 
 def flash(msg: str) -> None:
@@ -445,9 +445,9 @@ def flash(msg: str) -> None:
             _with_screen(_run)
         except curses.error:
             _degrade_to_text()
-            print(f"  {msg}")
+            print(f"  {_single_line(msg)}")
     else:
-        print(f"  {msg}")
+        print(f"  {_single_line(msg)}")
 
 
 def box_menu(
@@ -877,6 +877,17 @@ def _single_line(text: str) -> str:
     return "".join(out)
 
 
+def _field_text(text: str) -> str:
+    """``text`` for display in a one-line prompt field: every control,
+    newline and tab included, becomes a caret picture. A prompt's default is
+    returned unchanged on Enter, so the field shows what is in it instead of
+    dropping characters the way ``_single_line`` does (#77)."""
+    return "".join(
+        _caret_picture(ch) if ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F else ch
+        for ch in text
+    )
+
+
 def _fit_cells(text: str, width: int) -> str:
     """``text`` truncated to at most ``width`` display cells; a wide
     character that would straddle the edge is dropped rather than drawn
@@ -1217,6 +1228,7 @@ def _tui_select(
     scrolls. ``PageUp``/``PageDown``/``Home``/``End`` jump across tall menus,
     and optional ``default=(si, ii)`` positions the initial cursor (#50)."""
     BOX_W = _TUI_BOX_W
+    hints = _single_line(hints)
 
     flat: list[tuple[int, int, str]] = []
     for si, (_, items) in enumerate(sections):
@@ -1572,30 +1584,34 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
             y += 1
 
             max_input = max(1, inner - 4)
-            # The viewport keeps the insertion point visible (#31): fill
-            # cells leftward from the cursor first (so a cursor parked at
-            # the end still sees the tail, as before), then rightward with
-            # what remains; ellipses mark each truncated side and drop a
-            # straddling wide character rather than splitting it.
-            left_room = max_input
-            start = pos
-            while start > 0:
-                cw = _cell_width(buf[start - 1])
-                if left_room < cw:
-                    break
-                left_room -= cw
-                start -= 1
-            right_room = left_room
-            end = pos
-            while end < len(buf):
-                cw = _cell_width(buf[end])
-                if right_room < cw:
-                    break
-                right_room -= cw
-                end += 1
+            # The viewport keeps the insertion point visible (#31). It fills
+            # leftward from the cursor first, so a cursor at the end sees the
+            # tail, then rightward with what remains. The ellipses that mark a
+            # truncated side are part of max_input, and so is the character
+            # under the cursor: unbudgeted, they pushed the text past the
+            # frame and the cursor onto the wrong character (#80). A wide
+            # character that would straddle an edge is dropped, never split.
+            glyphs = [_field_text(ch) for ch in buf]
+            widths = [_cell_width(g) for g in glyphs]
+            start, end = 0, len(buf)
+            if sum(widths) > max_input:
+                under = widths[pos] + (pos + 1 < len(buf)) if pos < len(buf) else 0
+                room = max_input - sum(widths[:pos])
+                if room < under:
+                    start = pos
+                    room = max_input - 1
+                    while start > 0 and room - under >= widths[start - 1]:
+                        start -= 1
+                        room -= widths[start]
+                if sum(widths[pos:]) > room:
+                    room -= 1
+                    end = pos
+                    while end < len(buf) and room >= widths[end]:
+                        room -= widths[end]
+                        end += 1
             prefix = "\u2026" if start > 0 else ""
             suffix = "\u2026" if end < len(buf) else ""
-            visible = prefix + "".join(buf[start:end]) + suffix
+            visible = prefix + "".join(glyphs[start:end]) + suffix
             input_text = _pad_cells(f" > {visible}", inner)
             _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
             _safe_addstr(stdscr, y, bx + 1, input_text, curses.color_pair(_CP_ITEM))
@@ -1627,9 +1643,7 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
             # (#31): the " > " gutter, the leading ellipsis if shown, then
             # the cells of the visible text before pos (#6's wide-character
             # rule carries over: cells of what is actually drawn).
-            cursor_x = (
-                bx + 4 + _cell_width(prefix) + _cell_width("".join(buf[start:pos]))
-            )
+            cursor_x = bx + 4 + _cell_width(prefix) + sum(widths[start:pos])
             try:
                 stdscr.move(input_y, min(cursor_x, bx + box_w - 2))
             except curses.error:
@@ -1648,16 +1662,16 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
                 if pos > 0:
                     del buf[pos - 1]
                     pos -= 1
-            elif key in (curses.KEY_DC, 4):  # Delete / Ctrl-D: remove at the cursor
+            elif key in (curses.KEY_DC, 4, "\x04"):  # Delete / Ctrl-D
                 if pos < len(buf):
                     del buf[pos]
-            elif key in (curses.KEY_LEFT, 2):  # Left / Ctrl-B
+            elif key in (curses.KEY_LEFT, 2, "\x02"):  # Left / Ctrl-B
                 pos = max(pos - 1, 0)
-            elif key in (curses.KEY_RIGHT, 6):  # Right / Ctrl-F
+            elif key in (curses.KEY_RIGHT, 6, "\x06"):  # Right / Ctrl-F
                 pos = min(pos + 1, len(buf))
-            elif key in (curses.KEY_HOME, 1):  # Home / Ctrl-A
+            elif key in (curses.KEY_HOME, 1, "\x01"):  # Home / Ctrl-A
                 pos = 0
-            elif key in (curses.KEY_END, 5):  # End / Ctrl-E
+            elif key in (curses.KEY_END, 5, "\x05"):  # End / Ctrl-E
                 pos = len(buf)
             elif key in (21, "\x15"):  # Ctrl-U: clear the field (pre-filled defaults)
                 buf.clear()

@@ -1,3 +1,18 @@
+# 2.15.3 (2026-12-31): Keep notices and prompts safe and fix prompt editing keys
+
+- **Terminal safety (#77)**: control characters in a `flash` or `notify`
+  message, a prompt's label or default, or a menu's `hints` could still reach
+  the terminal. A crafted file name in `prompt_path`'s "Not found" notice was
+  enough. They are now dropped from one-line rows and shown as caret pictures
+  (`^[`) elsewhere. Pressing Enter still returns a prompt's default unchanged.
+- **Prompt editing keys (#80)**: Ctrl-A, Ctrl-B, Ctrl-D, Ctrl-E and Ctrl-F
+  were documented but did nothing in a real terminal. They work now.
+- **Long prompt values (#80)**: the ellipsis on each cut-off side now fits
+  inside the box, and the cursor sits on the character it will insert before.
+- **Tests (#84)**: the pager's real-terminal test no longer fails when the
+  pager exits normally but slowly. 298 tests pass on Linux, 17 of which fail on
+  2.15.2.
+
 # 2.15.2 (2026-12-31): Keep the review queue selection and panes scrollable
 
 - **Review queue (#76)**: the list viewport follows the selected row,

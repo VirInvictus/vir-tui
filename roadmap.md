@@ -86,6 +86,10 @@ history); the living part is Open / parked below.
 - **2.15.2 (2026-12-31)**: review queue selection-following viewport and
   independent detail/diff scrolling (#76, @0xDemigod).
 
+- **2.15.3 (2026-12-31 issue sweep, batch 1)**: #77 the last raw-control paths
+  in notices, prompts and menu hints, #80 prompt Ctrl keys and ellipsis
+  overflow, and #84 the flaky pager PTY test.
+
 ## Open / parked
 
 Open bugs live in the GitHub issue tracker. Reopened feature work:

@@ -904,13 +904,16 @@ def test_pty_pager_still_renders_curses_on_a_real_terminal():
                     # cold CI runner (the newline also frees a degrade path).
                     os.write(master, b"q\n")
                     sent = True
-        if proc.poll() is None:
+        # The child closes its end of the PTY just before the kernel reports
+        # its exit, so EIO is not yet proof of a hang: wait it out (#84).
+        try:
+            rc = proc.wait(timeout=max(1.0, deadline - time.time()))
+        except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=10)
             pytest.fail(
                 "pager did not exit on q; tail: {!r}".format(b"".join(chunks)[-400:])
             )
-        rc = proc.wait(timeout=10)
         # Drain anything still buffered after exit.
         while True:
             ready, _, _ = select.select([master], [], [], 0.1)
@@ -1291,7 +1294,106 @@ def test_tui_prompt_wide_value_keeps_the_cursor_visible(monkeypatch, one_shot_sc
     got = menu._tui_prompt_str("T", value)
     assert got == "X" + value
     moves = one_shot_screen.moves
-    assert moves and all(0 <= x < 80 for _y, x in moves)
+    bx = (80 - menu._TUI_BOX_W) // 2
+    last = bx + menu._TUI_BOX_W - 2
+    assert moves and all(bx + 4 <= x <= last for _y, x in moves)
+
+
+@pytest.mark.parametrize(
+    "keys, expected",
+    [
+        ("\x01\x04\x06X\x05\x02Y\r", "bXcYd"),
+        ("\x01X\r", "Xabcd"),
+        ("\x02X\r", "abcXd"),
+        ("\x01\x04\r", "bcd"),
+        ("\x01\x05X\r", "abcdX"),
+        ("\x01\x06X\r", "aXbcd"),
+    ],
+)
+def test_tui_prompt_ctrl_keys_arrive_as_strings(
+    monkeypatch, one_shot_screen, keys, expected
+):
+    # get_wch() returns control characters as str; the int-only checks
+    # matched nothing a real terminal sends (#80).
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    one_shot_screen.keys = iter(keys)
+    assert menu._tui_prompt_str("T", "abcd") == expected
+
+
+def _prompt_field(scr):
+    """(text inside the frame, cursor offset into it) of the last frame."""
+    row, x = scr.moves[-1]
+    fields = [(dx, t) for y, dx, t in scr.drawn if y == row and t.startswith(" > ")]
+    dx, text = fields[-1]
+    return text, x - dx
+
+
+@pytest.mark.parametrize("width", [18, 80])
+@pytest.mark.parametrize("value", ["0123456789" * 5, "\u65e5" * 30, "a\u65e5" * 20])
+def test_tui_prompt_viewport_budgets_its_ellipses(
+    monkeypatch, one_shot_screen, value, width
+):
+    # At every cursor position both ellipses fit in the frame and the cursor
+    # sits on the character it would insert before (#80).
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    one_shot_screen.w = width
+    inner = min(menu._TUI_BOX_W, width) - 2
+    for pos in range(len(value) + 1):
+        lefts = [menu.curses.KEY_LEFT] * (len(value) - pos)
+        one_shot_screen.keys = iter([*lefts, "\r"])
+        assert menu._tui_prompt_str("T", value) == value
+        text, cursor = _prompt_field(one_shot_screen)
+        assert menu._cell_width(text) == inner
+        body = text[3:].rstrip()
+        shown = body.strip("\u2026")
+        assert body.startswith("\u2026") or value.startswith(shown)
+        assert body.endswith("\u2026") or value.endswith(shown)
+        assert cursor <= inner - 1
+        before = menu._fit_cells(text, cursor)
+        assert menu._cell_width(before) == cursor
+        under = text[len(before) :][:1]
+        assert under == (value[pos] if pos < len(value) else " ")
+
+
+def test_tui_prompt_marks_both_truncated_sides(monkeypatch, one_shot_screen):
+    # The issue's case: 50 characters, cursor at 45, 80 columns.
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    one_shot_screen.keys = iter([menu.curses.KEY_LEFT] * 5 + ["\r"])
+    menu._tui_prompt_str("T", "0123456789" * 5)
+    text, cursor = _prompt_field(one_shot_screen)
+    assert text.startswith(" > \u2026") and text.rstrip().endswith("\u2026")
+    assert text[cursor] == "5"
+
+
+def test_pty_prompt_ctrl_keys_edit_the_field():
+    # The same keys through real curses, where the bug lived (#80).
+    if not menu.HAVE_CURSES:
+        pytest.skip("curses unavailable")
+    master, slave = pty.openpty()
+    code = (
+        "import sys, vir_tui.menu as m; "
+        "sys.stderr.write(repr(m._tui_prompt_str('T', 'abcd')))"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=slave,
+        stdout=slave,
+        stderr=subprocess.PIPE,
+        env=_child_env(),
+    )
+    os.close(slave)
+    try:
+        ready, _, _ = select.select([master], [], [], 20)
+        assert ready, "the prompt never drew"
+        os.read(master, 65536)
+        os.write(master, b"\x01\x04\x06X\x05\x02Y\r")
+        _out, err = proc.communicate(timeout=20)
+        assert err.decode().strip() == "'bXcYd'"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        os.close(master)
 
 
 def test_pager_search_clears_on_an_emptied_prompt(monkeypatch, one_shot_screen):
@@ -3941,9 +4043,6 @@ def test_place_image_block_reserves_and_places(monkeypatch, capsys):
     assert "a=T," in stream and "f=100,c=26,r=20,q=2" in stream
     assert ",," not in stream
 
-    def test_placeholder():
-        pass
-
 
 def test_reserve_rows_scrolls_and_marks(monkeypatch, capsys):
     from vir_tui import graphics
@@ -4181,3 +4280,75 @@ def test_images_stay_off_until_the_host_asks(auto_images):
         with pytest.raises(TypeError):
             vir_tui.configure_images(auto=bad)
     assert auto_images.images_enabled() is False
+
+
+# --- Untrusted text on the notice and prompt paths (#77) ------------------------------
+
+_HOSTILE = "bad\x1b[31mred\x9b2J\x07\x7f"
+
+
+def _raw_controls(text, allowed="\n"):
+    return [
+        ch
+        for ch in text
+        if (ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F) and ch not in allowed
+    ]
+
+
+def test_text_notices_neutralize_controls(monkeypatch, capsys):
+    monkeypatch.setattr(menu, "_USE_CURSES", False)
+    menu.flash(_HOSTILE + "\nnext")
+    out = capsys.readouterr().out
+    assert not _raw_controls(out)
+    assert out == "  bad[31mred2J next\n"
+    # notify keeps its line breaks, like the pager it stands in for.
+    menu.notify(_HOSTILE + "\nnext")
+    out = capsys.readouterr().out
+    assert not _raw_controls(out)
+    assert out == "  bad^[[31mred^[2J^G^?\nnext\n"
+    menu.notify("日本 café")
+    assert capsys.readouterr().out == "  日本 café\n"
+
+
+def test_flash_neutralizes_controls_when_curses_dies(monkeypatch, capsys):
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+
+    def dead(_run):
+        raise menu.curses.error("gone")
+
+    monkeypatch.setattr(menu, "_with_screen", dead)
+    menu.flash(_HOSTILE)
+    assert not _raw_controls(capsys.readouterr().out)
+
+
+def test_text_prompt_neutralizes_label_and_default(monkeypatch):
+    monkeypatch.setattr(menu, "_USE_CURSES", False)
+    prompts = []
+    monkeypatch.setattr(builtins, "input", lambda p: prompts.append(p) or "")
+    # Only the display changes: bare Enter still returns the exact default.
+    assert menu._prompt_str(_HOSTILE, _HOSTILE + "\n") == _HOSTILE + "\n"
+    assert not _raw_controls(prompts[0], allowed="")
+    assert "[bad^[[31mred^[2J^G^?^J]" in prompts[0]
+
+
+def test_curses_prompt_and_menu_hints_draw_no_controls(monkeypatch, one_shot_screen):
+    monkeypatch.setattr(menu, "_USE_CURSES", True)
+    value = _HOSTILE + "\tend"
+    one_shot_screen.keys = iter([menu.curses.KEY_LEFT, "\r"])
+    assert menu._tui_prompt_str("T", value) == value
+    text, cursor = _prompt_field(one_shot_screen)
+    assert text[cursor] == "d"  # two-cell pictures keep the cursor aligned
+    one_shot_screen.keys = iter(["q"])
+    menu._tui_select("T", [("", ["one"])], hints=_HOSTILE)
+    assert any("bad[31mred2J" in t for _y, _x, t in one_shot_screen.drawn)
+    assert not [t for _y, _x, t in one_shot_screen.drawn if _raw_controls(t, "")]
+
+
+def test_review_diff_header_and_fallback_title_neutralize_controls(capsys):
+    view = review.DiffView("a", "b", filename=_HOSTILE + "\n")
+    for side_by_side in (False, True):
+        lines = review._diff_lines(view, side_by_side=side_by_side, width=80)
+        assert not _raw_controls(lines[0], allowed="")
+    row = review.ReviewItem("x", "ok")
+    review._print_fallback_list(_HOSTILE, [row], {"x": review.Decision.PENDING}, 0)
+    assert not _raw_controls(capsys.readouterr().out)
