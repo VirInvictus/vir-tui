@@ -80,6 +80,9 @@ history); the living part is Open / parked below.
   CalibreQuarry #554: a host can show images in Ghostty and Kitty without
   `VIR_TUI_IMAGES`.
 
+- **2.15.1 (2026-12-31)**: HTML inline spacing and closed list/quote
+  block boundaries (#79, @cheyener).
+
 ## Open / parked
 
 Open bugs live in the GitHub issue tracker. Reopened feature work:
