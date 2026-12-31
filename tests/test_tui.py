@@ -3436,6 +3436,59 @@ def test_queue_cancel_and_empty(monkeypatch):
     assert review.review_queue("Q", []) == []
 
 
+def _queue_frames(monkeypatch, keys, default_id=None):
+    frames = []
+
+    def capture(scr):
+        frames.append("\n".join(text for _, _, text in scr.drawn))
+        scr.drawn.clear()
+
+    monkeypatch.setattr(_FakeScr, "refresh", capture)
+    items = [review.ReviewItem(f"id{i}", f"Row {i}") for i in range(30)]
+    lines = "\n".join(f"Line {i:02d}" for i in range(40))
+    items[20].detail = lines
+    items[20].diff = review.DiffView("old", lines)
+    _boot_queue(monkeypatch, [*keys, "q"], items, h=12, w=80, default_id=default_id)
+    return frames
+
+
+@pytest.mark.parametrize(
+    "keys, default_id",
+    [
+        ([menu.curses.KEY_END], None),
+        (["j"] * 29, None),
+        ([menu.curses.KEY_NPAGE] * 4, None),
+        ([], "id29"),
+    ],
+)
+def test_queue_keeps_selection_visible(monkeypatch, keys, default_id):
+    frames = _queue_frames(monkeypatch, keys, default_id)
+    assert ">[ ] Row 29" in frames[-1]
+
+
+@pytest.mark.parametrize("pane", ["v", "\t"])
+def test_queue_scrolls_pane_without_moving_selection(monkeypatch, pane):
+    c = menu.curses
+    keys = [pane, c.KEY_DOWN, "j", c.KEY_NPAGE, c.KEY_END]
+    keys += [c.KEY_UP, "k", c.KEY_PPAGE, c.KEY_HOME, pane]
+    frames = _queue_frames(monkeypatch, keys, "id20")
+    bottom = [
+        max(map(int, re.findall(r"Line (\d+)", frame)), default=-1)
+        for frame in frames[1:-1]
+    ]
+    assert 0 <= bottom[0] < bottom[1] < bottom[2] < bottom[3] < bottom[4] == 39
+    assert 39 > bottom[5] > bottom[6] > bottom[7] > bottom[8] == bottom[0]
+    assert ">[ ] Row 20" in frames[-1]
+
+
+def test_queue_switching_pane_or_layout_resets_scroll(monkeypatch):
+    end = menu.curses.KEY_END
+    frames = _queue_frames(monkeypatch, ["v", end, "\t", end, "s"], "id20")
+    assert "Line 39" in frames[2] and "Line 39" in frames[4]
+    assert "+Line 00" in frames[3]
+    assert "| Line 00" in frames[5]
+
+
 def test_queue_default_id_and_sort_key(monkeypatch):
     items = [
         review.ReviewItem("x", "bbb"),

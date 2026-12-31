@@ -182,7 +182,7 @@ def _queue_curses(
         nonlocal sel, query, side_by_side
         menu._curs_set(0)
         pane: str | None = None  # None | "detail" | "diff"
-        top = 0
+        top = pane_top = 0
         while True:
             shown = _visible(items, query)
             if sel >= len(shown):
@@ -193,11 +193,15 @@ def _queue_curses(
                 stdscr, 0, 0, menu._fit_cells(f" {title} ", w), curses.A_REVERSE
             )
             status = f" filter:{query}" if query else ""
-            if pane == "diff" and side_by_side and w < 46:
+            max_rows = max(1, h - 3)
+            diff_width = max(w - 1, 1)
+            if pane == "diff" and side_by_side and diff_width < 46:
                 side_by_side = False
+                pane_top = 0
             if pane is None:
-                max_rows = max(1, h - 3)
-                top = min(top, max(0, len(shown) - max_rows))
+                top = min(top, sel, max(0, len(shown) - max_rows))
+                top = max(top, sel - max_rows + 1)
+                last = max(0, len(shown) - 1)
                 window = shown[top : top + max_rows]
                 for i, it in enumerate(window):
                     badge = _BADGE[decisions[it.id]]
@@ -218,11 +222,11 @@ def _queue_curses(
                         lines = _diff_lines(
                             it.diff,
                             side_by_side=side_by_side,
-                            width=max(w - 1, 1),
+                            width=diff_width,
                         )
-                max_rows = max(1, h - 3)
-                top = min(top, max(0, len(lines) - max_rows))
-                for i, ln in enumerate(lines[top : top + max_rows]):
+                last = max(0, len(lines) - max_rows)
+                pane_top = min(pane_top, last)
+                for i, ln in enumerate(lines[pane_top : pane_top + max_rows]):
                     line = menu._fit_cells(f" {_single_line(ln)}", w)
                     menu.safe_addstr(stdscr, 1 + i, 0, line, curses.A_NORMAL)
             hints = "a/r/d decide · p clear · A/R/D visible · / filter · v detail · Tab diff · s layout · c commit · q cancel"
@@ -253,39 +257,40 @@ def _queue_curses(
                 new = menu._tui_prompt_str("Filter", query)
                 if new is not None:
                     query = new
-                    top = 0
-                continue
-            if key in (curses.KEY_UP, "k"):
-                sel = max(sel - 1, 0)
-                continue
-            if key in (curses.KEY_DOWN, "j"):
-                sel = min(sel + 1, max(len(shown) - 1, 0))
-                continue
-            if key in (curses.KEY_PPAGE,):
-                sel = max(sel - max(1, h - 3), 0)
-                continue
-            if key in (curses.KEY_NPAGE,):
-                sel = min(sel + max(1, h - 3), max(len(shown) - 1, 0))
-                continue
-            if key in (curses.KEY_HOME,):
-                sel = 0
-                continue
-            if key in (curses.KEY_END,):
-                sel = max(len(shown) - 1, 0)
+                    top = pane_top = 0
                 continue
             if key == "v":
                 pane = None if pane == "detail" else "detail"
-                top = 0
+                pane_top = 0
                 continue
             if key in ("\t", 9):
                 pane = None if pane == "diff" else "diff"
-                top = 0
+                pane_top = 0
                 continue
             if key == "s":
                 side_by_side = not side_by_side
+                pane_top = 0
                 continue
-            if key in (curses.KEY_RESIZE,):
+
+            pos = sel if pane is None else pane_top
+            if key in (curses.KEY_UP, "k"):
+                pos = max(pos - 1, 0)
+            elif key in (curses.KEY_DOWN, "j"):
+                pos = min(pos + 1, last)
+            elif key == curses.KEY_PPAGE:
+                pos = max(pos - max_rows, 0)
+            elif key == curses.KEY_NPAGE:
+                pos = min(pos + max_rows, last)
+            elif key == curses.KEY_HOME:
+                pos = 0
+            elif key == curses.KEY_END:
+                pos = last
+            else:
                 continue
+            if pane is None:
+                sel = pos
+            else:
+                pane_top = pos
 
     try:
         return menu._with_screen(_run)
