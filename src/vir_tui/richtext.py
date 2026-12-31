@@ -361,14 +361,12 @@ class _HTMLCollector(HTMLParser):
                 if open_tag == tag:
                     break
             return
-        if tag in ("ul", "ol"):
-            self._flush()
-            if self._lists:
+        if tag in ("ul", "ol", "blockquote"):
+            if tag == "blockquote":
+                self._quotes = max(self._quotes - 1, 0)
+            elif self._lists:
                 self._lists.pop()
-            return
-        if tag == "blockquote":
-            self._flush()
-            self._quotes = max(self._quotes - 1, 0)
+            self._start_block("quote" if self._quotes else "p", self._quotes)
             return
         if tag in _HEADINGS or tag in ("p", "li", "pre"):
             self._flush()
@@ -387,7 +385,9 @@ class _HTMLCollector(HTMLParser):
         # the boundary space between "...with " and "<u>underline</u>" lives
         # in the chunk text, and dropping it would glue words together.
         text = re.sub(r"\s+", " ", data)
-        if text.strip():
+        # A space between inline tags arrives as its own data chunk.
+        # Ignore indentation before a block's first run.
+        if text.strip() or self._runs:
             self._runs.append(Span(text, self._style()))
 
     def close(self) -> None:
