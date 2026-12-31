@@ -1,3 +1,15 @@
+# 2.15.1 (2026-12-31): Preserve HTML inline spacing and block boundaries
+
+- **Rich-text HTML (#79)**: preserve whitespace between inline runs so
+  styled words and links no longer run together, without adding spaces
+  where punctuation or adjacent tags have none. Closing a list or quote
+  returns subsequent text to a paragraph or an enclosing quote.
+- **Tests**: cover inline separators, punctuation, closing containers,
+  nested quotes, and the previously fixed narrow-prefix width guarantee.
+  All 272 tests passed on Linux; Ruff lint and formatting passed.
+
+Thanks to @cheyener for the HTML adapter fixes and regression tests (PR #101).
+
 # 2.15.0 (2026-12-31): Let a host show images in known terminals
 
 - **`configure_images(auto=True)`**: a host can now show images without the
