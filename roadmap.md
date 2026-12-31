@@ -90,6 +90,11 @@ history); the living part is Open / parked below.
   in notices, prompts and menu hints, #80 prompt Ctrl keys and ellipsis
   overflow, and #84 the flaky pager PTY test.
 
+- **2.16.0 (2026-12-31 issue sweep, batch 2)**: #92 one image wire path, #90
+  recovery after an interrupted image write, #87 raw RGBA length check, #94
+  cursor-anchored image helpers deprecated for 3.0, #81 complete `__all__`,
+  and #93 pyright and annotation rules in CI.
+
 ## Open / parked
 
 Open bugs live in the GitHub issue tracker. Reopened feature work:

@@ -1236,7 +1236,9 @@ def _tui_select(
             flat.append((si, ii, label))
     filter_on = len(flat) >= _FILTER_MIN_ITEMS
 
-    def _build_plan(visible) -> list[tuple[str, Any]]:
+    def _build_plan(
+        visible: list[tuple[int, int, str]],
+    ) -> list[tuple[str, Any]]:
         """The content as one plan of rows: separators, headers, items.
         Depends only on the filtered view, so it rebuilds on filter edits
         instead of on every navigation keypress (#9)."""
@@ -1535,7 +1537,7 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
     clears the field."""
     BOX_W = _TUI_BOX_W
 
-    def _run(stdscr) -> str | None:
+    def _run(stdscr: _CursesWindow) -> str | None:
         _curs_set(1)
         buf = list(default or "")
         pos = len(buf)
@@ -1989,7 +1991,7 @@ def tui_page(title: str, content: str) -> None:
     line_cells = [_cell_width(ln) for ln in lines]
     max_line_len = max(line_cells, default=0)
 
-    def _run(stdscr):
+    def _run(stdscr: _CursesWindow) -> None:
         _curs_set(0)
         top = 0
         left = 0

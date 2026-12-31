@@ -15,7 +15,7 @@ Any breaking changes to `vir-tui` MUST be cascaded to the following applications
 - This is a generalized library. Do NOT hardcode domain menus. Pass them via `tui_select`.
 - **Module invariants**: `review.py` writes nothing; the host owns every mutation. `graphics.py` never fetches, reads files, decodes, or waits on a terminal reply; the host hands it finished PNG or RGBA bytes. Images are off by default; only the host turns on `configure_images(auto=True)`.
 - **Theme overrides**: hosts pick a preset (`preset=...` or `VIR_TUI_THEME`) or remap color pairs and box glyphs through `configure_theme(preset=..., color_pairs=..., glyphs=...)` (semantic names, validated); never edit the `_CP_*` ids or glyph defaults for one host's sake.
-- **Test story**: run the suite as `PYTHONPATH=src python -m pytest tests/`, plus `ruff check src/ tests/` and `ruff format --check src/ tests/` (matching CI). A bare pytest from the repo root silently imports the stale ambient site-packages install and tests nothing that changed.
+- **Test story**: run the suite as `PYTHONPATH=src python -m pytest tests/`, plus `ruff check src/ tests/`, `ruff format --check src/ tests/`, and `pyright src/vir_tui/` (matching CI). A bare pytest from the repo root silently imports the stale ambient site-packages install and tests nothing that changed.
 - **Version carriers**: `VERSION` and `pyproject.toml` are the only version files (`uv.lock` is not tracked in this zero-dependency repo).
 
 ## Release flow

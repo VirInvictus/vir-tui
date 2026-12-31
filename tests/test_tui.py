@@ -1,8 +1,10 @@
+import base64
 import builtins
 import os
 import pty
 import re
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -2468,6 +2470,11 @@ def test_package_all_exports_public_surface_and_hides_internals():
     # leak stdlib warnings or internal submodules.
     assert hasattr(vir_tui, "__all__")
     exported = set(vir_tui.__all__)
+    # Both directions: a public name imported at the top level but missing
+    # from __all__ breaks typed re-exports (#81).
+    submodules = {"core", "menu", "graphics", "richtext", "review"}
+    bound = {name for name in vars(vir_tui) if not name.startswith("_")}
+    assert bound - submodules - {"warnings", "Any"} == exported
     assert "warnings" not in exported
     assert "core" not in exported
     assert "menu" not in exported
@@ -3910,10 +3917,10 @@ def test_graphics_format_code_is_integral(monkeypatch, capsys, enabled, wire_for
     for place in (
         graphics.place_image,
         graphics.place_image_block,
-        graphics.place_image_beside,
+        graphics._place_image_beside,
         graphics.transmit_image_placeholders,
     ):
-        extra = {"col_offset": 1} if place is graphics.place_image_beside else {}
+        extra = {"col_offset": 1} if place is graphics._place_image_beside else {}
         with pytest.raises(ValueError):
             place(
                 b"xxxx",
@@ -3935,10 +3942,10 @@ def test_graphics_validate_dimensions_before_writing(monkeypatch, capsys, enable
     for place in (
         graphics.place_image,
         graphics.place_image_block,
-        graphics.place_image_beside,
+        graphics._place_image_beside,
         graphics.transmit_image_placeholders,
     ):
-        extra = {"col_offset": 1} if place is graphics.place_image_beside else {}
+        extra = {"col_offset": 1} if place is graphics._place_image_beside else {}
         with pytest.raises(ValueError):
             place(b"x", columns=bad, rows=1, **extra)
         with pytest.raises(ValueError):
@@ -3949,9 +3956,9 @@ def test_graphics_validate_dimensions_before_writing(monkeypatch, capsys, enable
             with pytest.raises(ValueError):
                 place(b"x", columns=1, rows=1, format=32, pixel_size=size, **extra)
     with pytest.raises(ValueError):
-        graphics.reserve_rows(bad)
+        graphics._reserve_rows(bad)
     with pytest.raises(ValueError):
-        graphics.place_image_beside(b"x", columns=1, rows=1, col_offset=bad)
+        graphics._place_image_beside(b"x", columns=1, rows=1, col_offset=bad)
     with pytest.raises(ValueError):
         graphics.placeholder_lines(bad, 1, 1)
     with pytest.raises(ValueError):
@@ -4048,13 +4055,13 @@ def test_reserve_rows_scrolls_and_marks(monkeypatch, capsys):
     from vir_tui import graphics
 
     _graphics_enabled(monkeypatch)
-    graphics.reserve_rows(20)
+    graphics._reserve_rows(20)
     stream = capsys.readouterr().out
     assert stream.startswith("\n" * 20)
     assert stream.endswith("\x1b7")
     # Disabled images: balanced no-op.
     monkeypatch.setenv("VIR_TUI_IMAGES", "0")
-    graphics.reserve_rows(20)
+    graphics._reserve_rows(20)
     assert capsys.readouterr().out == ""
 
 
@@ -4065,10 +4072,10 @@ def test_mark_and_beside_place_in_the_margin(monkeypatch, capsys):
     from vir_tui import graphics
 
     _graphics_enabled(monkeypatch)
-    graphics.mark_cursor()
+    graphics._mark_cursor()
     mark = capsys.readouterr().out
     assert mark == "\x1b7"
-    image_id = graphics.place_image_beside(
+    image_id = graphics._place_image_beside(
         b"PNG!", columns=26, rows=20, col_offset=42, format=100
     )
     assert image_id >= 1
@@ -4078,8 +4085,8 @@ def test_mark_and_beside_place_in_the_margin(monkeypatch, capsys):
     assert "c=26,r=20" in stream
     # Disabled images: both calls are balanced no-ops.
     monkeypatch.setenv("VIR_TUI_IMAGES", "0")
-    graphics.mark_cursor()
-    graphics.place_image_beside(b"PNG!", columns=1, rows=1, col_offset=1)
+    graphics._mark_cursor()
+    graphics._place_image_beside(b"PNG!", columns=1, rows=1, col_offset=1)
     assert capsys.readouterr().out == ""
 
 
@@ -4352,3 +4359,174 @@ def test_review_diff_header_and_fallback_title_neutralize_controls(capsys):
     row = review.ReviewItem("x", "ok")
     review._print_fallback_list(_HOSTILE, [row], {"x": review.Decision.PENDING}, 0)
     assert not _raw_controls(capsys.readouterr().out)
+
+
+# --- One image wire path, recovery, and the deprecated helpers -------------------------
+
+
+def _expected_wire(payload, image_id, fields, tail):
+    """The byte-exact transmission, chunked at 4096 base64 characters."""
+    encoded = base64.b64encode(payload).decode("ascii")
+    chunks = [encoded[i : i + 4096] for i in range(0, len(encoded), 4096)]
+    more = [int(i + 1 < len(chunks)) for i in range(len(chunks))]
+    wire = f"\x1b_Ga=T,{fields.format(i=image_id)}{tail},q=2,m={more[0]};"
+    wire += chunks[0] + "\x1b\\"
+    for flag, chunk in zip(more[1:], chunks[1:]):
+        wire += f"\x1b_Gm={flag};{chunk}\x1b\\"
+    return wire
+
+
+@pytest.mark.parametrize("payload", [b"PNG!", bytes(range(256)) * 40])
+def test_image_wire_format_is_byte_exact(monkeypatch, capsys, payload):
+    # Placeholders and placements share one emitter (#92); U=1 is the only
+    # difference between them.
+    from vir_tui import graphics
+
+    _graphics_enabled(monkeypatch)
+    size = {"columns": 26, "rows": 20}
+    image_id = graphics.transmit_image_placeholders(payload, **size)
+    assert capsys.readouterr().out == _expected_wire(
+        payload, image_id, "U=1,i={i},f=100,", "c=26,r=20"
+    )
+    image_id = graphics.place_image(payload, **size)
+    assert capsys.readouterr().out == _expected_wire(
+        payload, image_id, "i={i},f=100,", "c=26,r=20"
+    )
+    rgba = {"format": 32, "pixel_size": (len(payload) // 4, 1)}
+    image_id = graphics.transmit_image_placeholders(payload, **size, **rgba)
+    assert capsys.readouterr().out == _expected_wire(
+        payload, image_id, "U=1,i={i},f=32,", f"s={len(payload) // 4},v=1,c=26,r=20"
+    )
+
+
+class _BreakingStdout:
+    """A stdout whose first graphics write fails part way through."""
+
+    def __init__(self, error, stays_broken=False):
+        self.error, self.stays_broken = error, stays_broken
+        self.text = ""
+
+    def write(self, text):
+        if self.error is not None:
+            error = self.error
+            if not self.stays_broken:
+                self.error = None
+            self.text += text[: len(text) // 2]
+            raise error
+        self.text += text
+
+    def flush(self):
+        pass
+
+
+@pytest.mark.parametrize("name", ["place_image", "transmit_image_placeholders"])
+def test_interrupted_image_write_closes_the_transmission(monkeypatch, name):
+    # A half-written escape sequence makes the terminal swallow whatever is
+    # printed next (#90).
+    from vir_tui import graphics
+
+    _graphics_enabled(monkeypatch)
+    send = getattr(graphics, name)
+    closing = "\x1b\\\x1b_Gq=2,m=0;\x1b\\"
+
+    stdout = _BreakingStdout(KeyboardInterrupt())
+    monkeypatch.setattr(sys, "stdout", stdout)
+    with pytest.raises(KeyboardInterrupt):
+        send(b"x" * 9000, columns=2, rows=2)
+    assert stdout.text.endswith(closing)
+
+    stdout = _BreakingStdout(OSError("gone"))
+    monkeypatch.setattr(sys, "stdout", stdout)
+    assert send(b"x" * 9000, columns=2, rows=2) is None
+    assert stdout.text.endswith(closing)
+
+    # A terminal that is really gone stays a quiet None.
+    stdout = _BreakingStdout(OSError("gone"), stays_broken=True)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    assert send(b"x" * 9000, columns=2, rows=2) is None
+
+
+def test_pty_ctrl_c_during_an_image_leaves_no_open_sequence():
+    # A real interrupt against a write the terminal is not draining.
+    code = (
+        "import signal, vir_tui\n"
+        # A shell's background job starts with SIGINT ignored.
+        "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+        "try:\n"
+        "    vir_tui.transmit_image_placeholders(b'x' * 4_000_000, columns=2, rows=2)\n"
+        "except KeyboardInterrupt:\n"
+        "    print('PROMPT')\n"
+    )
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=slave,
+        stdout=slave,
+        stderr=subprocess.DEVNULL,
+        env=dict(_child_env(), VIR_TUI_IMAGES="1"),
+    )
+    os.close(slave)
+    try:
+        ready, _, _ = select.select([master], [], [], 20)
+        assert ready, "the image was never sent"
+        time.sleep(0.2)
+        proc.send_signal(signal.SIGINT)
+        stream = b""
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if not ready:
+                if proc.poll() is not None:
+                    break
+                continue
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            stream += data
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        os.close(master)
+    assert len(stream) < 4_000_000  # it really was cut short
+    # What the terminal shows once every complete sequence is consumed.
+    shown = re.sub(rb"\x1b_G.*?\x1b\\", b"", stream, flags=re.DOTALL)
+    assert shown.strip() == b"PROMPT"
+
+
+def test_raw_rgba_payload_must_match_pixel_size(monkeypatch, capsys):
+    from vir_tui import graphics
+
+    _graphics_enabled(monkeypatch)
+    size = {"columns": 2, "rows": 2, "format": 32, "pixel_size": (2, 2)}
+    for place in (
+        graphics.place_image,
+        graphics.place_image_block,
+        graphics.transmit_image_placeholders,
+    ):
+        for wrong in (12, 15, 17):
+            with pytest.raises(ValueError, match=rf"16 bytes.*got {wrong}"):
+                place(b"\x00" * wrong, **size)
+        assert capsys.readouterr().out == ""
+        assert place(b"\x00" * 16, **size) is not None
+        capsys.readouterr()
+    # PNG is compressed, so its length says nothing about its dimensions.
+    assert graphics.place_image(b"PNG", columns=2, rows=2, pixel_size=(9, 9))
+
+
+@pytest.mark.parametrize("name", ["mark_cursor", "reserve_rows", "place_image_beside"])
+def test_cursor_anchored_image_helpers_are_deprecated(name):
+    from vir_tui import graphics
+
+    for module in (vir_tui, graphics):
+        with pytest.warns(DeprecationWarning, match=f"{name} is deprecated") as seen:
+            helper = getattr(module, name)
+        assert helper is getattr(graphics, f"_{name}")
+        assert seen[0].filename == __file__
+    assert name not in vir_tui.__all__
+    with pytest.raises(AttributeError):
+        getattr(graphics, "no_such" + "_name")

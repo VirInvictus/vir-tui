@@ -68,13 +68,13 @@ Optional, opt-in, and conservative: one backend (the Kitty graphics protocol), h
 - **`images_enabled()`**: whether placement may write. It needs an explicit `VIR_TUI_IMAGES=1` (`true`, `yes`, and `on` also work; anything else is off), an interactive stdout, and no live curses session (graphics bytes would corrupt its screen). An unset variable is off unless the host called `configure_images(auto=True)`. Pipes, redirects, and CI are off by default; SSH/tmux capability is never guessed.
 - **`configure_images(*, auto)`**: what an unset `VIR_TUI_IMAGES` means in this process; call it once at startup. `False` is the default: images stay off. With `True` they are on when `TERM` is exactly `xterm-ghostty` or `xterm-kitty` and none of `TMUX`, `STY`, `ZELLIJ`, `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY` or `CI` is set. The terminal is never queried, so a Kitty older than 0.28 can show stray characters for `placeholder_lines`; `VIR_TUI_IMAGES=0` turns images off there. A set variable always wins, and the interactive and curses rules still apply. Raises `TypeError` for anything but a bool.
 
-The four functions that send an image share these keyword-only parameters:
+The functions that send an image share these keyword-only parameters:
 
 - `columns`, `rows`: the display size in terminal cells.
-- `format=100`: PNG bytes (the default; the terminal reads the image's own dimensions). `format=32` is raw RGBA bytes and requires `pixel_size`. Convert anything else, such as a JPEG cover, before calling.
+- `format=100`: PNG bytes (the default; the terminal reads the image's own dimensions). `format=32` is raw RGBA bytes, four per pixel, and requires `pixel_size`. Convert anything else, such as a JPEG cover, before calling.
 - `pixel_size=None`: `(width, height)` in pixels, used only with `format=32`.
 
-Each returns the Kitty image id, or `None` when images are unavailable or the write fails.
+Each returns the Kitty image id, or `None` when images are unavailable or the write fails. If Ctrl-C or an error cuts a write short, the open sequence is closed first, so the terminal does not swallow the output that follows; Ctrl-C then propagates.
 
 **In the text flow.** Prefer this for an image next to text: it occupies ordinary cells, so it scrolls with the content and cannot cover it.
 
@@ -93,11 +93,7 @@ for i, line in enumerate(card):  # lines already padded to one width
 - **`place_image(payload, *, columns, rows, format=100, pixel_size=None)`**: draws the image at the cursor. Output that scrolls the screen afterwards moves the image with it.
 - **`place_image_block(payload, *, columns, rows, format=100, pixel_size=None)`**: reserves `rows` blank lines, draws the image in them, and leaves the cursor below, ready for more output.
 
-**Beside printed text.** The older cursor-based layout. It depends on the screen not scrolling between the mark and the placement, so use the placeholder functions in new code.
-
-- **`mark_cursor()`**: saves the cursor position for `place_image_beside`. Call it before printing the text.
-- **`reserve_rows(rows)`**: prints `rows` blank lines, then saves the cursor position, which is the line after them. An alternative to `mark_cursor`.
-- **`place_image_beside(payload, *, columns, rows, col_offset, format=100, pixel_size=None)`**: returns to the saved position, moves right `col_offset` cells, and draws the image there. The cursor stays at the image's top-left cell, so move below the block before printing more.
+**Deprecated.** `mark_cursor()`, `reserve_rows(rows)`, and `place_image_beside(payload, *, columns, rows, col_offset, format=100, pixel_size=None)` are the older cursor-based layout, which breaks when the screen scrolls between the mark and the placement. They still work, emit `DeprecationWarning`, and will be removed in 3.0. Use the placeholder functions instead.
 
 **Cleanup.**
 
@@ -108,7 +104,8 @@ because a bad argument is a host bug. A payload that is not bytes raises
 `TypeError`. These raise `ValueError`: an empty payload or one over 8 MiB;
 dimensions or offsets that are not positive integers (booleans are rejected);
 a format other than 100 or 32; a `pixel_size` that is not a pair of positive
-integers; and an image ID outside `1..0xFFFFFF`. A missing, closed, or invalid
+integers; a `format=32` payload whose length is not width x height x 4; and an
+image ID outside `1..0xFFFFFF`. A missing, closed, or invalid
 stdout file descriptor is an unavailable terminal, not a host error.
 
 ## Decision queue

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vir-tui"
-version = "2.15.3"
+version = "2.16.0"
 description = "A lightweight, terminal UI primitive library for the VirInvictus CLI toolchain."
 readme = "README.md"
 requires-python = ">=3.14"
@@ -35,4 +35,6 @@ Changelog = "https://github.com/VirInvictus/vir-tui/blob/main/patchnotes.md"
 Issues = "https://github.com/VirInvictus/vir-tui/issues"
 
 [tool.ruff]
-lint.extend-ignore = ['F401', 'BLE001', 'S110', 'RUF059', 'I001']
+lint.extend-select = ['ANN001', 'ANN002', 'ANN003', 'ANN201', 'ANN202', 'ANN204', 'RUF022']
+lint.extend-ignore = ['BLE001', 'S110', 'RUF059', 'I001']
+lint.per-file-ignores = { 'tests/*' = ['ANN'] }

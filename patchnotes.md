@@ -1,3 +1,24 @@
+# 2.16.0 (2026-12-31): One image wire path and checked public exports
+
+- **Interrupted images (#90)**: pressing Ctrl-C while an image was being sent
+  could leave Ghostty or Kitty swallowing the output that followed. The
+  open sequence is now closed first. Ctrl-C still propagates, and a failed
+  write still returns `None`.
+- **Raw RGBA images (#87)**: a `format=32` payload whose length does not match
+  `pixel_size` now raises `ValueError` with the expected size. It used to draw
+  nothing without an error.
+- **Deprecated (#94)**: `mark_cursor`, `reserve_rows` and `place_image_beside`
+  still work but emit `DeprecationWarning`, and will be removed in 3.0. Their
+  layout breaks when the screen scrolls. Use `transmit_image_placeholders` with
+  `placeholder_lines`.
+- **Exports (#81)**: `place_image_block`, `placeholder_lines` and
+  `transmit_image_placeholders` were missing from `__all__`, so strict type
+  checkers rejected importing them from `vir_tui`.
+- **Internals (#92, #93)**: one function now writes every image, and the bytes
+  sent are unchanged. CI also runs pyright and checks for unused imports and
+  missing annotations.
+- **Tests**: 307 pass on Linux, including a real Ctrl-C during an image write.
+
 # 2.15.3 (2026-12-31): Keep notices and prompts safe and fix prompt editing keys
 
 - **Terminal safety (#77)**: control characters in a `flash` or `notify`

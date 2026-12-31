@@ -22,6 +22,8 @@ from __future__ import annotations
 import base64
 import os
 import sys
+import warnings
+from typing import Any
 
 from . import menu
 
@@ -165,7 +167,31 @@ def _validated(
             f"format must be one of {_FORMATS} (100 PNG, 32 raw RGBA); "
             "other encodings need a host-side conversion"
         )
-    return _pixel_fields(format, pixel_size)
+    pixel_fields = _pixel_fields(format, pixel_size)
+    if format == 32 and pixel_size is not None:
+        # q=2 hides the terminal's own complaint, so a mismatch would
+        # otherwise draw nothing and say nothing (#87).
+        width, height = pixel_size
+        expected = width * height * 4
+        if len(payload) != expected:
+            raise ValueError(
+                f"format=32 with pixel_size={pixel_size} needs {expected} bytes "
+                f"(4 per RGBA pixel), got {len(payload)}"
+            )
+    return pixel_fields
+
+
+# Closes whatever an interrupted transmission left open: ST ends the escape
+# sequence, and an empty final chunk (m=0) ends the chunked upload.
+_ABORT_TRANSMISSION = "\x1b\\\x1b_Gq=2,m=0;\x1b\\"
+
+
+def _abort_transmission() -> None:
+    try:
+        sys.stdout.write(_ABORT_TRANSMISSION)
+        sys.stdout.flush()
+    except OSError, ValueError:
+        pass
 
 
 def _transmit(
@@ -175,9 +201,13 @@ def _transmit(
     format: int,
     pixel_fields: str,
     pin: bool = False,
+    unicode_placeholder: bool = False,
 ) -> int | None:
-    """The single wire-format author: every placement entry point funnels
-    here, so the APC shape exists in exactly one place."""
+    """The single wire-format author: every entry point that sends an image
+    funnels here, so the APC shape exists in exactly one place. A write cut
+    short by Ctrl-C or an error is closed off, or the terminal would swallow
+    whatever is printed next (#90)."""
+    assert not (pin and unicode_placeholder)
     image_id = _mint_image_id()
     encoded = base64.b64encode(payload).decode("ascii")
     chunks = [encoded[i : i + _CHUNK] for i in range(0, len(encoded), _CHUNK)]
@@ -197,9 +227,12 @@ def _transmit(
     # pin (C=1) keeps the cursor parked: the beside layout restores to a
     # mark inside the host's text and the cursor must stay there. C=0 is
     # the default and is omitted, per kitty's own emitter convention.
+    # unicode_placeholder (U=1) makes the placement virtual: the image shows
+    # only where the host prints the placeholder grid.
     pin_field = "C=1," if pin else ""
+    virtual_field = "U=1," if unicode_placeholder else ""
     head = (
-        f"\x1b_Ga=T,i={image_id},f={format},{pin_field}{pixel_fields}"
+        f"\x1b_Ga=T,{virtual_field}i={image_id},f={format},{pin_field}{pixel_fields}"
         f"c={columns},r={rows},q=2,m={1 if len(chunks) > 1 else 0};"
     )
     pieces = []
@@ -210,7 +243,11 @@ def _transmit(
     try:
         sys.stdout.write(body)
         sys.stdout.flush()
+    except KeyboardInterrupt:
+        _abort_transmission()
+        raise
     except OSError, ValueError:
+        _abort_transmission()
         return None
     return image_id
 
@@ -283,7 +320,7 @@ def place_image_block(
     return image_id
 
 
-def mark_cursor() -> None:
+def _mark_cursor() -> None:
     """DECSC: park a restore point at the current cursor, for a later
     ``place_image_beside``. A no-op when images are unavailable, so the
     mark/beside pairing stays balanced on every terminal."""
@@ -296,7 +333,7 @@ def mark_cursor() -> None:
         pass
 
 
-def reserve_rows(rows: int) -> None:
+def _reserve_rows(rows: int) -> None:
     """Print ``rows`` blank lines, then save the cursor position (DECSC)
     for ``place_image_beside``: an alternative to ``mark_cursor`` in the
     beside layout. The saved position is the line after the blank rows.
@@ -314,7 +351,7 @@ def reserve_rows(rows: int) -> None:
         pass
 
 
-def place_image_beside(
+def _place_image_beside(
     payload: bytes,
     *,
     columns: int,
@@ -329,9 +366,7 @@ def place_image_beside(
     placement does not advance the cursor (``C=1``), so it stays at the
     image's top-left cell and the host must move below the block before
     printing more. Same gates, validation, and returns as ``place_image``.
-    Pair it with ``mark_cursor`` called before the text prints. New code
-    should prefer ``transmit_image_placeholders``, which survives
-    scrolling."""
+    Pair it with ``mark_cursor`` called before the text prints."""
     pixel_fields = _validated(payload, columns, rows, format, pixel_size)
     if not _is_positive_int(col_offset):
         raise ValueError("col_offset must be a positive integer")
@@ -706,24 +741,9 @@ def transmit_image_placeholders(
         )
     if not images_enabled():
         return None
-    image_id = _mint_image_id()
-    encoded = base64.b64encode(payload).decode("ascii")
-    chunks = [encoded[i : i + _CHUNK] for i in range(0, len(encoded), _CHUNK)]
-    head = (
-        f"\x1b_Ga=T,U=1,i={image_id},f={format},{pixel_fields}"
-        f"c={columns},r={rows},q=2,m={1 if len(chunks) > 1 else 0};"
+    return _transmit(
+        payload, columns, rows, format, pixel_fields, unicode_placeholder=True
     )
-    pieces = []
-    for index, chunk in enumerate(chunks):
-        more = 1 if index + 1 < len(chunks) else 0
-        pieces.append(f"\x1b_Gm={more};{chunk}\x1b\\")
-    body = head + chunks[0] + "\x1b\\" + "".join(pieces[1:])
-    try:
-        sys.stdout.write(body)
-        sys.stdout.flush()
-    except OSError, ValueError:
-        return None
-    return image_id
 
 
 def placeholder_lines(columns: int, rows: int, image_id: int) -> list[str]:
@@ -753,3 +773,28 @@ def placeholder_lines(columns: int, rows: int, image_id: int) -> list[str]:
         rest = _PLACEHOLDER * (columns - 1)
         lines.append(f"{fg}{first}{rest}\x1b[39m")
     return lines
+
+
+# The cursor-anchored beside layout lost to the placeholder grid: it breaks as
+# soon as the screen scrolls (#94). The names still resolve, with a warning.
+_DEPRECATED = {
+    "mark_cursor": _mark_cursor,
+    "place_image_beside": _place_image_beside,
+    "reserve_rows": _reserve_rows,
+}
+
+
+def _deprecated(name: str, module: str, stacklevel: int) -> Any:
+    warnings.warn(
+        f"{module}.{name} is deprecated; use transmit_image_placeholders and "
+        "placeholder_lines instead. It will be removed in 3.0.",
+        DeprecationWarning,
+        stacklevel=stacklevel + 1,
+    )
+    return _DEPRECATED[name]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _DEPRECATED:
+        return _deprecated(name, __name__, stacklevel=2)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

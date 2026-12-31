@@ -16,12 +16,15 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from itertools import zip_longest
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import menu
 from .core import _sanitize_controls
 from .menu import _single_line
 from .richtext import Document, render_document
+
+if TYPE_CHECKING:
+    from curses import window as _CursesWindow
 
 
 class Decision(str, Enum):
@@ -178,7 +181,7 @@ def _queue_curses(
     query = ""
     side_by_side = False
 
-    def _run(stdscr):
+    def _run(stdscr: _CursesWindow) -> list[ReviewResult] | None:
         nonlocal sel, query, side_by_side
         menu._curs_set(0)
         pane: str | None = None  # None | "detail" | "diff"
