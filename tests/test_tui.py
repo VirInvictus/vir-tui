@@ -2910,6 +2910,46 @@ def test_pager_curses_path_draws_caret_pictures(monkeypatch):
 # --- 2.9.0 (#56): rich text model, HTML adapter, renderer, panels --------------
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("<b>Hello</b> <i>world</i>", "Hello world"),
+        ("<a href='x'>one</a> \n <a href='y'>two</a>", "one two"),
+        ("<u>underline</u>.", "underline."),
+        ("<b>one</b><i>two</i>", "onetwo"),
+    ],
+)
+def test_html_inline_spacing(source, expected):
+    doc = richtext.html_to_document(f"<p>{source}</p>")
+    assert richtext.render_document(doc, 40, ansi=False) == [expected]
+
+
+@pytest.mark.parametrize(
+    ("source", "first"),
+    [
+        ("<blockquote>quoted</blockquote>", richtext.Quote),
+        ("<ul><li>item</ul>", richtext.ListItem),
+        ("<ol><li>item</ol>", richtext.ListItem),
+    ],
+)
+def test_html_text_after_container_starts_a_paragraph(source, first):
+    doc = richtext.html_to_document(source + "after")
+    assert [type(block) for block in doc.blocks] == [first, richtext.Paragraph]
+    assert doc.blocks[1].spans[0].text == "after"
+
+
+def test_html_nested_quote_restores_outer_quote():
+    doc = richtext.html_to_document(
+        "<blockquote>outer<blockquote>inner</blockquote>more</blockquote>after"
+    )
+    assert [type(block) for block in doc.blocks] == [
+        richtext.Quote,
+        richtext.Quote,
+        richtext.Quote,
+        richtext.Paragraph,
+    ]
+
+
 def test_html_adapter_allowlist_and_degradation():
     # #56: the semantic allowlist maps to styles and blocks; unknown tags
     # are transparent containers; script/style content drops; attributes
