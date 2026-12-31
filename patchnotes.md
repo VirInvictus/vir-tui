@@ -1,3 +1,17 @@
+# 2.15.2 (2026-12-31): Keep the review queue selection and panes scrollable
+
+- **Review queue (#76)**: the list viewport follows the selected row,
+  including an initial selection below the first screen, after filtering
+  and after terminal resizes. Details and diffs scroll independently
+  with arrows, j/k, PageUp/PageDown, Home and End; closing a pane returns
+  to the same selected row. Switching pane or diff layout resets its scroll.
+- **Tests**: seven regression cases fail on the previous version and
+  pass now; 279 tests passed on Linux with Ruff lint and formatting clean.
+  Independent resize, narrowing, empty-filter and visible-only bulk
+  decision checks also passed.
+
+Thanks to @0xDemigod for the viewport fixes and regression tests (PR #102).
+
 # 2.15.1 (2026-12-31): Preserve HTML inline spacing and block boundaries
 
 - **Rich-text HTML (#79)**: preserve whitespace between inline runs so

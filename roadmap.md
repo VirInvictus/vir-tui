@@ -83,6 +83,9 @@ history); the living part is Open / parked below.
 - **2.15.1 (2026-12-31)**: HTML inline spacing and closed list/quote
   block boundaries (#79, @cheyener).
 
+- **2.15.2 (2026-12-31)**: review queue selection-following viewport and
+  independent detail/diff scrolling (#76, @0xDemigod).
+
 ## Open / parked
 
 Open bugs live in the GitHub issue tracker. Reopened feature work:
