@@ -8,7 +8,7 @@ Read `spec.md` before making changes.
 
 ### Consumers
 Any breaking changes to `vir-tui` MUST be cascaded to the following applications that depend on it (manifest floors, verified 2026-12-31):
-1. `CalibreQuarry` (PyPI floor `vir-tui>=2.14.2`)
+1. `CalibreQuarry` (PyPI floor `vir-tui>=2.15.0`)
 2. `lattice-music` (PyPI floor `vir-tui>=2.8.0`)
 3. `bindery-cli` (PyPI floor `vir-tui>=2.8.0`, gated `python_version >= '3.14'`)
 
