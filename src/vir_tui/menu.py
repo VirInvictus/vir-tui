@@ -285,8 +285,11 @@ def ask(label: str, default: str | None) -> str:
 
 
 def ask_yn(label: str, default: str = "N") -> bool:
-    """Yes/no prompt: any answer starting with y is a yes. Raises
-    CancelledError on cancel, like ask()."""
+    """Yes/no prompt: a box with Yes and No buttons, or a typed answer in
+    text mode, where anything starting with y is a yes. ``default`` picks
+    the button Enter presses. Raises CancelledError on cancel, like ask()."""
+    if _USE_CURSES:
+        return _tui_yes_no(label, default.strip().lower().startswith("y"))
     return ask(label, default).lower().startswith("y")
 
 
@@ -382,12 +385,14 @@ def prompt_path(label: str, default: str = "", *, must_exist: bool = True) -> st
 
 def confirm(label: str, default: bool = False, *, danger: bool = False) -> bool:
     """Yes/no gate worded for destructive actions. ``danger`` prefixes the
-    label, forces the safe No default regardless of ``default``, and
-    approves only an explicit y/yes: bare Enter and words that merely
-    start with y ("yesterday") cannot authorize anything (#11). Ordinary
-    prompts keep the caller's default and the lenient starts-with-y
-    reading."""
+    label and forces the safe No default regardless of ``default``. Yes then
+    takes two deliberate steps: choosing it (y, an arrow, or a click), then
+    accepting. In text mode it approves only an explicit y/yes: bare Enter
+    and words that merely start with y ("yesterday") cannot authorize
+    anything (#11). Ordinary prompts keep the caller's default."""
     text = f"DANGER: {label}" if danger else label
+    if danger and _USE_CURSES:
+        return _tui_yes_no(text, False, danger=True)
     if danger:
         return ask(text, "N").strip().lower() in ("y", "yes")
     return ask_yn(text, "y" if default else "N")
@@ -407,7 +412,8 @@ def notify(msg: str) -> None:
 
 
 def flash(msg: str) -> None:
-    """A one-line status notice on the hints row: any key dismisses it. For
+    """A one-line status notice on the hints row: any key or click dismisses
+    it. For
     lightweight acknowledgements (a path typo, a setting flip) whose weight
     does not justify the full-screen pager notify() runs. Prints in text
     mode."""
@@ -435,7 +441,13 @@ def flash(msg: str) -> None:
             stdscr.refresh()
             # Keep waiting across terminal resizes so the notice redraws at
             # the new geometry instead of dismissing unread (#43).
-            if stdscr.get_wch() != curses.KEY_RESIZE:
+            key = _next_key(stdscr)
+            if key == curses.KEY_MOUSE:
+                # A click acknowledges; the wheel or half a click does not.
+                event = mouse.read_mouse()
+                if event is not None and event.activates:
+                    return
+            elif key != curses.KEY_RESIZE:
                 return
 
     if _USE_CURSES:
@@ -821,6 +833,12 @@ def _enable_mouse() -> None:
 _HINT_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     "↑↓": (("↑", "KEY_UP"), ("↓", "KEY_DOWN")),
     "←→": (("←", "KEY_LEFT"), ("→", "KEY_RIGHT")),
+    "←→ Home End": (
+        ("←", "KEY_LEFT"),
+        ("→", "KEY_RIGHT"),
+        (" Home", "KEY_HOME"),
+        (" End", "KEY_END"),
+    ),
     "PgUp/PgDn": (("PgUp/", "KEY_PPAGE"), ("PgDn", "KEY_NPAGE")),
     "n/N": (("n/", "n"), ("N", "N")),
     "g/G": (("g/", "g"), ("G", "G")),
@@ -829,7 +847,10 @@ _HINT_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     "⌫": (("⌫", "KEY_BACKSPACE"),),
     "Esc": (("Esc", "\x1b"),),
     "q": (("q", "q"),),
+    "y": (("y", "y"),),
+    "n": (("n", "n"),),
     "q/Esc": (("q/Esc", "q"),),
+    "Ctrl-U": (("Ctrl-U", "\x15"),),
 }
 
 # One hint: words joined by single spaces.
@@ -852,7 +873,8 @@ def _map_hints(
     typed text may sit."""
     for match in _HINT_RE.finditer(text, start):
         hint = match.group()
-        parts = _HINT_KEYS.get(hint.split(" ", 1)[0], ())
+        named = [key for key in _HINT_KEYS if f"{hint} ".startswith(f"{key} ")]
+        parts = _HINT_KEYS[max(named, key=len)] if named else ()
         pos = match.start()
         for i, (part, name) in enumerate(parts):
             # The last half also carries the label.
@@ -865,6 +887,17 @@ def _map_hints(
                 _KeyPress(getattr(curses, name) if name[:4] == "KEY_" else name),
             )
             pos = end
+
+
+def _draw_hints(
+    stdscr: _CursesWindow, y: int, w: int, text: str, hits: mouse.HitMap[Any]
+) -> None:
+    """Draw a box's hint row, centered and cut to the terminal's width
+    (#26), and make its hints clickable."""
+    text = _fit_cells(text, w)
+    x = max(0, (w - _cell_width(text)) // 2)
+    _safe_addstr(stdscr, y, x, text, curses.color_pair(_CP_HINT) | curses.A_DIM)
+    _map_hints(hits, y, x, text)
 
 
 def _next_key(stdscr: _CursesWindow) -> str | int:
@@ -1590,7 +1623,8 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
     append-only model is gone). The viewport keeps the cursor visible,
     sliding under long values instead of pinning the tail. Enter accepts
     (bare Enter = the default); Esc cancels and returns None; Ctrl-U
-    clears the field."""
+    clears the field. A click moves the insertion point, and the hints are
+    buttons (#65)."""
     BOX_W = _TUI_BOX_W
 
     def _run(stdscr: _CursesWindow) -> str | None:
@@ -1675,6 +1709,15 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
             _safe_addstr(stdscr, y, bx + 1, input_text, curses.color_pair(_CP_ITEM))
             _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
             input_y = y
+            # A click moves the insertion point: onto the character under
+            # it, or to the end of the visible text past it.
+            hits: mouse.HitMap[int | _KeyPress] = mouse.HitMap(h, w)
+            hits.add(y, bx + 1, 1, inner, end)
+            cell = bx + 4 + _cell_width(prefix)
+            hits.add(y, bx + 1, 1, cell - bx - 1, start)
+            for i in range(start, end):
+                hits.add(y, cell, 1, widths[i], i)
+                cell += widths[i]
             y += 1
 
             _hborder(
@@ -1687,15 +1730,7 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
             )
             # Narrow panes: truncate to the terminal, same rule as the
             # menu's hints (#26).
-            hints_w = min(_cell_width(hints), w)
-            hx = max(0, (w - hints_w) // 2)
-            _safe_addstr(
-                stdscr,
-                y,
-                hx,
-                _fit_cells(hints, hints_w),
-                curses.color_pair(_CP_HINT) | curses.A_DIM,
-            )
+            _draw_hints(stdscr, y, w, hints, hits)
 
             # The cursor sits at the insertion point inside the viewport
             # (#31): the " > " gutter, the leading ellipsis if shown, then
@@ -1708,7 +1743,17 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
                 pass
             stdscr.refresh()
 
-            key = stdscr.get_wch()
+            key = _next_key(stdscr)
+            if key == curses.KEY_MOUSE:
+                event = mouse.read_mouse()
+                if event is None or not event.activates:
+                    continue
+                hit = hits.at(event.y, event.x)
+                if isinstance(hit, _KeyPress):
+                    key = hit.key  # dispatched below, like the key itself
+                else:
+                    pos = pos if hit is None else hit
+                    continue
             if key in (curses.KEY_ENTER, 10, 13, "\n", "\r"):
                 # buf starts pre-filled with the default, so bare Enter
                 # still returns it; an explicit clear (Ctrl-U, backspace)
@@ -1748,6 +1793,113 @@ def _tui_prompt_str(label: str, default: str | None) -> str | None:
         # _USE_CURSES is now False, so this re-asks via the text prompt.
         _degrade_to_text()
         return _prompt_str(label, default)
+
+
+def _tui_yes_no(label: str, default: bool, *, danger: bool = False) -> bool:
+    """Boxed Yes/No question. y, n, the arrows and Tab choose, Enter
+    accepts, Esc and Ctrl-C raise CancelledError. A choice never answers by
+    itself on the keyboard, so typing "y" and Enter leaves no stray Enter
+    for the next widget. A click on a button answers, except that ``danger``
+    makes a click on Yes only choose it: a second click meant for the screen
+    before must not approve anything (#65). The question wraps: what is
+    being approved has to be readable in full."""
+    from .richtext import Style, _wrap_runs
+
+    question = [(_single_line(label).strip(), Style())]
+
+    def _run(stdscr: _CursesWindow) -> bool | None:
+        _curs_set(0)
+        yes = default
+        while True:
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            box_w = min(_TUI_BOX_W, w)
+            inner = box_w - 2
+            bx = max(0, (w - box_w) // 2)
+            fa = curses.color_pair(_CP_FRAME)
+            hits: mouse.HitMap[bool | _KeyPress] = mouse.HitMap(h, w)
+
+            wrapped = _wrap_runs(question, max(1, inner - 4))
+            lines = ["".join(text for text, _style in line) for line in wrapped]
+            room = max(1, h - 6)  # the buttons and hints stay on screen
+            if len(lines) > room:
+                lines = [*lines[: room - 1], f"{lines[room - 1]} \u2026"]
+            y = max(0, (h - 7 - len(lines)) // 2)
+
+            top = (_glyph("tl"), _glyph("hline"), _glyph("tr"))
+            rule = (_glyph("soft_l"), _glyph("hline_light"), _glyph("soft_r"))
+            bottom = (_glyph("bl"), _glyph("hline"), _glyph("br"))
+            header_attr = curses.color_pair(_CP_HEADER) | curses.A_BOLD
+            _hborder(stdscr, y, bx, inner, *top, fa)
+            for line in lines:
+                y += 1
+                _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
+                text = _pad_cells(f"  {line}", inner)
+                _safe_addstr(stdscr, y, bx + 1, text, header_attr)
+                _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
+            _hborder(stdscr, y + 1, bx, inner, *rule, fa)
+            y += 2
+            _safe_addstr(stdscr, y, bx, _glyph("vline"), fa)
+            _safe_addstr(stdscr, y, bx + box_w - 1, _glyph("vline"), fa)
+            _hborder(stdscr, y + 1, bx, inner, *bottom, fa)
+
+            item_attr = curses.color_pair(_CP_ITEM)
+            _safe_addstr(stdscr, y, bx + 1, " " * inner, item_attr)
+            x = bx + 3
+            for value, name in ((True, "Yes"), (False, "No")):
+                attr = item_attr
+                text = f"  {name}  "
+                if value == yes:
+                    # The brackets keep the choice visible without color.
+                    attr = curses.color_pair(_CP_SELECTED) | curses.A_BOLD
+                    text = f"[ {name} ]"
+                text = _fit_cells(text, max(0, bx + box_w - 1 - x))
+                _safe_addstr(stdscr, y, x, text, attr)
+                hits.add(y, x, 1, len(text), value)
+                x += len(text) + 2
+
+            hints = "←→ Choose  y Yes  n No  ⏎ Accept  Esc Cancel"
+            _draw_hints(stdscr, y + 3, w, hints, hits)
+            stdscr.refresh()
+
+            key = _next_key(stdscr)
+            if key == curses.KEY_MOUSE:
+                event = mouse.read_mouse()
+                if event is None or not event.activates:
+                    continue
+                hit = hits.at(event.y, event.x)
+                if isinstance(hit, _KeyPress):
+                    key = hit.key  # dispatched below, like the key itself
+                elif hit is None:
+                    continue
+                elif hit and danger:
+                    yes = True
+                    continue
+                else:
+                    return hit
+            if key in (curses.KEY_ENTER, 10, 13, "\n", "\r"):
+                return yes
+            if key in (27, "\x1b"):
+                return None
+            if key in ("y", "Y"):
+                yes = True
+            elif key in ("n", "N"):
+                yes = False
+            elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, "\t", 9):
+                yes = not yes
+
+    try:
+        answer = _with_screen(_run)
+    except KeyboardInterrupt:
+        answer = None  # Ctrl-C at a prompt cancels, exactly like Esc
+    except curses.error:
+        # _USE_CURSES is now False, so this re-asks via the text prompt.
+        _degrade_to_text()
+        typed = ask(label, "Y" if default else "N").strip().lower()
+        return typed in ("y", "yes") if danger else typed.startswith("y")
+    if answer is None:
+        raise CancelledError
+    return answer
 
 
 def _tui_pause() -> None:
@@ -1792,7 +1944,15 @@ def _tui_pause() -> None:
 
             # Redraw on KEY_RESIZE so the centered box follows terminal
             # resizes instead of staying clipped at the old size (#43).
-            key = stdscr.get_wch()
+            key = _next_key(stdscr)
+            if key == curses.KEY_MOUSE:
+                event = mouse.read_mouse()
+                if event is not None and event.activates:
+                    hits: mouse.HitMap[bool] = mouse.HitMap(h, w)
+                    hits.add(y - 2, bx, 3, box_w, True)
+                    if hits.at(event.y, event.x):
+                        return
+                continue
             if key in (curses.KEY_ENTER, 10, 13, "\n", "\r", "q", "Q", 27, "\x1b"):
                 return
 

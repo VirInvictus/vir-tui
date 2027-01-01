@@ -5084,3 +5084,190 @@ def test_pty_mouse_switched_off_is_never_requested():
     err, stream = _click_child(_MENU_CHILD, [], keys=b"q", VIR_TUI_MOUSE="0")
     assert err == "None"
     assert not re.search(rb"\?[0-9;]*1000h", stream) and b"One" in stream
+
+
+def _confirm(**kw):
+    return lambda: menu.confirm("Delete it?", **kw)
+
+
+@pytest.mark.parametrize(
+    "keys, default, danger, expected",
+    [
+        ("y\r", False, False, True),
+        ("n\r", True, False, False),  # used to append to the default: "yn" was a yes
+        ("\r", False, False, False),
+        ("\r", True, False, True),
+        ("yes\r", False, False, True),
+        ("yn\r", True, False, False),
+        ("\t\r", False, False, True),
+        ("x\r", True, False, True),
+        ("y\r", False, True, True),
+        ("\r", True, True, False),  # danger ignores a Yes default
+        ("yn\r", False, True, False),
+    ],
+)
+def test_yes_no_box_keys(monkeypatch, keys, default, danger, expected):
+    run = _confirm(default=default, danger=danger)
+    result, frames = _run_with_clicks(monkeypatch, run, list(keys))
+    assert result is expected
+    first = [t for _y, _x, t in frames[0]]
+    assert ("[ Yes ]" in first) == (default and not danger)
+    assert ("[ No ]" in first) != ("[ Yes ]" in first)
+
+
+def test_yes_no_box_arrows_and_cancel(monkeypatch):
+    c = menu.curses
+    run = _confirm()
+    assert _run_with_clicks(monkeypatch, run, [c.KEY_RIGHT, "\r"])[0] is True
+    steps = [c.KEY_LEFT, c.KEY_RIGHT, "\r"]
+    assert _run_with_clicks(monkeypatch, run, steps)[0] is False
+    for steps in (["\x1b"], ["y", "\x1b"], [_click("Esc Cancel")]):
+        with pytest.raises(menu.CancelledError):
+            _run_with_clicks(monkeypatch, run, steps)
+    assert _run_with_clicks(monkeypatch, lambda: menu.ask_yn("Go?", "Y"), ["\r"])[0]
+
+
+def test_yes_no_box_clicks(monkeypatch):
+    run = _confirm()
+    assert _run_with_clicks(monkeypatch, run, [_click("Yes")])[0] is True
+    run_yes = _confirm(default=True)
+    assert _run_with_clicks(monkeypatch, run_yes, [_click("No")])[0] is False
+    steps = [_click("y Yes"), _click("⏎ Accept")]
+    assert _run_with_clicks(monkeypatch, run, steps)[0] is True
+
+
+def test_danger_needs_a_choice_and_an_accept(monkeypatch):
+    run = _confirm(danger=True)
+    # No amount of clicking on Yes, scrolling, or clicking around approves.
+    yes_only = [
+        _click("Yes"),
+        _click("Yes", action="BUTTON1_DOUBLE_CLICKED"),
+        _click("Yes", action="BUTTON4_PRESSED"),
+        _click("DANGER"),
+        "\x1b",
+    ]
+    with pytest.raises(menu.CancelledError):
+        _run_with_clicks(monkeypatch, run, yes_only)
+    steps = [_click("Yes"), _click("⏎ Accept")]
+    assert _run_with_clicks(monkeypatch, run, steps)[0] is True
+    assert _run_with_clicks(monkeypatch, run, [_click("⏎ Accept")])[0] is False
+    assert _run_with_clicks(monkeypatch, run, [_click("No")])[0] is False
+
+
+@pytest.mark.parametrize("w", [6, 12, 20, 80])
+def test_yes_no_box_fits_narrow_panes(monkeypatch, w):
+    run = _confirm(danger=True)
+    result, frames = _run_with_clicks(monkeypatch, run, ["y", "\r"], w=w)
+    assert result is True
+    for frame in frames:
+        assert all(x + menu._cell_width(t) <= w for _y, x, t in frame if t)
+
+
+def test_yes_no_box_degrades_to_text(monkeypatch):
+    def dead(_run):
+        raise menu.curses.error("gone")
+
+    for danger, typed, expected in (
+        (False, "yep", True),
+        (True, "yep", False),
+        (True, "yes", True),
+    ):
+        monkeypatch.setattr(menu, "_USE_CURSES", True)
+        monkeypatch.setattr(menu, "_with_screen", dead)
+        monkeypatch.setattr(builtins, "input", lambda prompt, typed=typed: typed)
+        assert menu.confirm("Wipe?", danger=danger) is expected
+        assert menu._USE_CURSES is False
+
+
+def test_prompt_click_moves_the_insertion_point(monkeypatch):
+    def edit(value, *steps):
+        run = lambda: menu._tui_prompt_str("T", value)
+        return _run_with_clicks(monkeypatch, run, [*steps, "\r"])[0]
+
+    assert edit("abcdef", _click("cde"), "X") == "abXcdef"
+    assert edit("abcdef", _click("abcdef", offset=6), "X") == "abcdefX"
+    assert edit("abcdef", _click("abcdef", offset=20), "X") == "abcdefX"
+    assert edit("abcdef", _click(" > "), "X") == "Xabcdef"
+    # Both cells of a wide character are that character.
+    assert edit("日本語", _click("本"), "X") == "日X本語"
+    assert edit("日本語", _click("本", offset=1), "X") == "日X本語"
+    # A cut-off value: clicks land on what is shown, ellipsis included.
+    long = "".join(chr(0x100 + i) for i in range(80))
+    assert edit(long, _click(long[60]), "X") == long[:60] + "X" + long[60:]
+    shown = edit(long, _click("\u2026"), "X")
+    assert shown.replace("X", "") == long and 35 < shown.index("X") < 45
+    # Outside the field, nothing moves.
+    assert edit("abcdef", (0, 0, "BUTTON1_CLICKED", 0), "X") == "abcdefX"
+
+
+def test_prompt_hints_are_clickable(monkeypatch):
+    def edit(*steps):
+        run = lambda: menu._tui_prompt_str("T", "abcd")
+        return _run_with_clicks(monkeypatch, run, list(steps))[0]
+
+    accept = _click("⏎ Accept")
+    assert edit(_click("←"), "X", accept) == "abcXd"
+    assert edit(_click("Home"), _click("→"), "X", accept) == "aXbcd"
+    assert edit(_click("Home"), _click("End"), "X", accept) == "abcdX"
+    assert edit(_click("Ctrl-U Clear"), "z", accept) == "z"
+    assert edit(_click("Esc Cancel")) is None
+    assert edit((5, 5, "BUTTON5_PRESSED", 0), "X", "\r") == "abcdX"
+
+
+def test_flash_waits_for_a_whole_click(monkeypatch):
+    # Any mouse event used to dismiss it, the wheel included.
+    steps = [
+        (5, 5, "BUTTON4_PRESSED", 0),
+        (5, 5, "BUTTON1_PRESSED", 0),
+        (5, 5, "BUTTON1_RELEASED", 0),
+    ]
+    run = lambda: menu.flash("Saved")
+    _result, frames = _run_with_clicks(monkeypatch, run, steps)
+    assert len(frames) == 3
+    _run_with_clicks(monkeypatch, run, ["x"])
+
+
+def test_pause_is_acknowledged_by_clicking_its_box(monkeypatch):
+    steps = [
+        (0, 0, "BUTTON1_CLICKED", 0),
+        _click("Press Enter", action="BUTTON5_PRESSED"),
+        _click("Press Enter"),
+    ]
+    _result, frames = _run_with_clicks(monkeypatch, menu._tui_pause, steps)
+    assert len(frames) == 3
+
+
+def test_pty_yes_no_answers_and_clicks():
+    if not menu.HAVE_CURSES:
+        pytest.skip("curses unavailable")
+    code = "import sys, vir_tui\nsys.stderr.write(repr(vir_tui.confirm('Go?', {})))"
+    assert _click_child(code.format("default=True"), [], keys=b"n\r")[0] == "False"
+    assert _click_child(code.format("danger=True"), [], keys=b"y\r")[0] == "True"
+    with pytest.MonkeyPatch.context() as patch:
+        _r, frames = _run_with_clicks(patch, _confirm(danger=True), ["\r"])
+    spots = {t: (y, x) for y, x, t in frames[0]}
+    yes = next(at for t, at in spots.items() if "Yes  " in t and "y Yes" not in t)
+    y, x = next(at for t, at in spots.items() if "⏎" in t)
+    hint = next(t for t in spots if "⏎" in t)
+    accept = (y, x + menu._cell_width(hint[: hint.index("⏎")]))
+    danger = code.format("danger=True")
+    assert _click_child(danger, [(*yes, 2), (*accept, 1)])[0] == "True"
+    assert _click_child(danger, [(*accept, 1)])[0] == "False"
+
+
+@pytest.mark.parametrize("w, h", [(80, 24), (40, 12), (24, 24), (80, 8)])
+def test_yes_no_box_shows_the_whole_question(monkeypatch, w, h):
+    # The boxed prompt cut it at 42 columns, warning included.
+    label = "\nPermanently delete 日本語 4821? This cannot be undone"
+    run = lambda: menu.confirm(label, danger=True)
+    result, frames = _run_with_clicks(monkeypatch, run, [_click("No")], h=h, w=w)
+    assert result is False
+    words = " ".join(t for _y, _x, t in frames[0]).split()
+    assert " ".join(f"DANGER: {label}".split()) in " ".join(
+        word for word in words if word not in "║╔╗╚╝╟╢" and "═" not in word
+    )
+    # With no room for all of it, the cut shows and the buttons stay.
+    _result, frames = _run_with_clicks(monkeypatch, run, ["\r"], h=7, w=24)
+    text = [t for _y, _x, t in frames[0]]
+    assert any("\u2026" in t for t in text) and "[ No ]" in text
+    assert max(y for y, _x, _t in frames[0]) < 7

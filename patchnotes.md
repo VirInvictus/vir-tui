@@ -1,3 +1,20 @@
+# 2.19.0 (2026-12-31): Give Yes/No questions real buttons and prompts a clickable cursor
+
+Second part of full mouse control (#65). The review queue follows.
+
+- **Yes/No questions**: `ask_yn` and `confirm` now show a box with Yes and No
+  buttons. `y`, `n`, the arrows or Tab choose, Enter accepts, and a click on a
+  button answers.
+- **Fixed, typed answers were ignored**: the old box started with the default
+  already in the field, so `y` became `Ny` and counted as a no, and `n` after a
+  Yes default became `Yn` and counted as a yes.
+- **Dangerous questions** still start on No. Clicking Yes only chooses it, and a
+  separate accept is needed, so a stray double-click cannot approve anything.
+- **Long questions wrap**: the old box cut them off, warnings included.
+- **Prompts**: a click in the field moves the cursor, and the hints are buttons.
+- **Notices**: a click dismisses them. The wheel no longer does.
+- **Tests**: 369 pass on Linux, including real mouse input through a terminal.
+
 # 2.18.0 (2026-12-31): Make the hints in menus and the pager clickable
 
 First part of full mouse control (#65). Prompts and the review queue follow.

@@ -34,16 +34,16 @@ The full exported surface of `vir_tui`, with the contract each name carries. Eve
 The prompts (`ask` through `prompt_path`) raise **`CancelledError`** when the user cancels (Esc in the TUI, Ctrl-C/EOF at a text prompt), so a multi-prompt handler aborts as one unit. The helpers after them (`out_note`, `notify`, `flash`, `pause`) never raise it.
 
 - **`ask(label, default)`**: one string prompt; returns the entered value (default on bare Enter). The curses prompt starts pre-filled with the default, carries full cursor editing (#31: Left/Right/Home/End and Ctrl-A/B/E/F move, Backspace and Delete/Ctrl-D remove around the insertion point, typing inserts at it, and the viewport slides to keep the cursor visible under long CJK values), and explicitly clearing it (Ctrl-U, backspace) returns `""` rather than resurrecting the default. Control characters in the label or default never reach the terminal; an accepted default is returned unchanged.
-- **`ask_yn(label, default="N")`**: yes/no; any answer starting with `y` is a yes.
-- **`confirm(label, default=False, *, danger=False)`**: yes/no gate for destructive actions; `danger` prefixes the label, forces the safe No default regardless of `default`, and approves only an explicit `y`/`yes`, so neither bare Enter nor a word that merely starts with y can authorize anything. Ordinary prompts keep the caller's default and the lenient starts-with-y reading.
+- **`ask_yn(label, default="N")`**: yes/no. In the TUI, a box with Yes and No buttons (#65): `y`, `n`, `←→` and Tab choose, Enter accepts, and a click on a button answers. `default` picks the button Enter presses. At a text prompt, any answer starting with `y` is a yes.
+- **`confirm(label, default=False, *, danger=False)`**: yes/no gate for destructive actions; `danger` prefixes the label, and forces the safe No default regardless of `default`. Approval then takes two steps in the TUI: choose Yes, then accept. A click on Yes only chooses it, so a stray double-click cannot approve. At a text prompt it takes an explicit `y`/`yes`, so neither bare Enter nor a word that merely starts with y can authorize anything. The question wraps, so a long one is readable in full.
 - **`prompt_int(label, default)`**: re-asks until numeric.
 - **`prompt_float(label, default, lo=None, hi=None)`**: re-asks with a reason on non-numeric (including NaN/Inf) or out-of-range input.
 - **`prompt_out(label, default)`**: output path: expands `~`, stays relative otherwise.
 - **`prompt_path(label, default="", *, must_exist=True)`**: absolute path prompt with a built-in existence loop; blank input re-prompts instead of silently resolving to the working directory, and Ctrl-C anywhere in the cycle (editing or at a notice) cancels with `CancelledError` (#25).
 - **`out_note(path)`**: "Report written to ..." footer text, or `""`.
 - **`notify(msg)`**: a notice the user must see before the next menu redraw (paged in curses, printed in text).
-- **`flash(msg)`**: a one-line status notice on the hints row; any key dismisses it (terminal resizes redraw it without dismissing, #43, and narrow panes truncate cleanly, #36). For acknowledgements whose weight does not justify `notify()`'s full-screen pager. Prints in text mode. Ctrl-C during a notice propagates instead of being swallowed (#25): the prompt chain translates it into its cancel contract (`prompt_path` raises `CancelledError`), and top-level CLIs see their usual exit-130 path.
-- **`pause()`**: wait for user acknowledgement before redrawing (the curses "Press Enter" box, redrawing on terminal resize, #43, or an input() line in text mode).
+- **`flash(msg)`**: a one-line status notice on the hints row; any key or click dismisses it, and the wheel does not (terminal resizes redraw it without dismissing, #43, and narrow panes truncate cleanly, #36). For acknowledgements whose weight does not justify `notify()`'s full-screen pager. Prints in text mode. Ctrl-C during a notice propagates instead of being swallowed (#25): the prompt chain translates it into its cancel contract (`prompt_path` raises `CancelledError`), and top-level CLIs see their usual exit-130 path.
+- **`pause()`**: wait for user acknowledgement before redrawing (the curses "Press Enter" box, which a click on it also answers, redrawing on terminal resize, #43, or an input() line in text mode).
 
 ## Capture
 
@@ -63,7 +63,7 @@ Opt-in additive surface for formatted cards (#56); everything builds on the untr
 
 ## Mouse (`vir_tui.mouse`, #65)
 
-In menus and the pager, a click on a hint such as `q Quit` does what the key does. This includes a host's own `hints`, when a hint starts with a key's name (`↑↓`, `←→`, `PgUp/PgDn`, `⏎`, `⌫`, `Esc`, `q`, `q/Esc`, `/`, `n/N`, `g/G`) and is set apart by two spaces: `"↑↓ Navigate  ⏎ Select  Esc Back"`. While the mouse is on, most terminals select text with Shift held.
+In menus, the pager and prompts, a click on a hint such as `q Quit` does what the key does. This includes a host's own `hints`, when a hint starts with a key's name (`↑↓`, `←→`, `PgUp/PgDn`, `⏎`, `⌫`, `Esc`, `q`, `q/Esc`, `y`, `n`, `/`, `n/N`, `g/G`, `Ctrl-U`) and is set apart by two spaces: `"↑↓ Navigate  ⏎ Select  Esc Back"`. In a prompt's field, a click moves the cursor. While the mouse is on, most terminals select text with Shift held.
 
 - **`configure_mouse(*, enabled)`**: turns mouse input on (the default) or off for this process, at once if a session is open. `VIR_TUI_MOUSE=0` or `1` overrides the host. Raises `TypeError` for anything but a bool.
 - **`read_mouse()`**: the `MouseEvent` behind a `curses.KEY_MOUSE` key, or `None`. Call it once for each `KEY_MOUSE`.

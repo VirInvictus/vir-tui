@@ -101,14 +101,16 @@ history); the living part is Open / parked below.
 
 - **2.18.0 (2026-12-31)**: #65 slice 1, the `mouse` module, its off switch, and
   clickable hints in menus and the pager.
+- **2.19.0 (2026-12-31)**: #65 slice 2, Yes/No buttons, click-to-place prompt
+  cursor, and clickable notices.
 
 ## Open / parked
 
 Open bugs live in the GitHub issue tracker. Reopened feature work:
 
 - [ ] **#65** mouse control for every interactive widget. Shipped: hit
-      testing, menus and the pager (2.18.0). Next: prompts and notices, then
-      the review queue. Dragging, hover and scrollbars are out.
+      testing, menus and the pager (2.18.0), prompts and notices (2.19.0).
+      Next: the review queue. Dragging, hover and scrollbars are out.
 
 ### Consumer Updates
 
