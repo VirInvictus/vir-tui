@@ -4710,7 +4710,8 @@ def test_queue_shows_the_filter_on_an_80_column_terminal(monkeypatch):
     replies = iter(["row y", "nothing"])
     monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: next(replies))
     frames = _queue_screens(monkeypatch, ["/", "/", "v"], items)
-    assert frames[1][10, 0][0].startswith("filter:row y · a/r/d")
+    assert frames[1][10, 0][0].startswith("a Accept  r Reject")
+    assert "/ Filter: row y  v Detail" in frames[1][11, 0][0]
     assert "row 1/1" in frames[1][0, 0][0]
     assert "row 0/0" in frames[2][0, 0][0]
     assert frames[3][0, 0][0].startswith(" [Detail] ")
@@ -5015,7 +5016,7 @@ def _click_child(code, clicks, keys=b"", term="xterm-256color", **env):
         stderr=subprocess.PIPE,
         env=dict(_child_env(), TERM=term, **env),
     )
-    os.close(slave)
+    slave_fd = slave  # kept open for resizes
     stream = b""
 
     def drain(quiet):
@@ -5032,8 +5033,12 @@ def _click_child(code, clicks, keys=b"", term="xterm-256color", **env):
     try:
         assert select.select([master], [], [], 20)[0], "the widget never drew"
         drain(0.3)
-        for y, x, times in clicks:
-            for _ in range(times):
+        for y, x, *times in clicks:
+            if not times:  # (rows, columns): resize instead
+                size = struct.pack("HHHH", y, x, 0, 0)
+                fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, size)
+                proc.send_signal(signal.SIGWINCH)
+            for _ in range(*times or [0]):
                 os.write(master, f"\x1b[<0;{x + 1};{y + 1}M".encode())
                 os.write(master, f"\x1b[<0;{x + 1};{y + 1}m".encode())
             drain(0.4)
@@ -5046,6 +5051,7 @@ def _click_child(code, clicks, keys=b"", term="xterm-256color", **env):
             proc.kill()
             proc.wait(timeout=10)
         os.close(master)
+        os.close(slave_fd)
 
 
 _MENU_CHILD = (
@@ -5271,3 +5277,210 @@ def test_yes_no_box_shows_the_whole_question(monkeypatch, w, h):
     text = [t for _y, _x, t in frames[0]]
     assert any("\u2026" in t for t in text) and "[ No ]" in text
     assert max(y for y, _x, _t in frames[0]) < 7
+
+
+def _queue_with_clicks(monkeypatch, steps, items=None, **size):
+    """Run a review queue on scripted keys and clicks. Returns the decisions
+    by id (None on cancel) and the frames."""
+    if items is None:
+        items = [
+            review.ReviewItem(
+                f"id{i}",
+                f"Book {i:02d}",
+                detail="\n".join(f"detail {i}.{n:02d}" for n in range(60)),
+                diff=review.DiffView("old\n", "new\n"),
+            )
+            for i in range(30)
+        ]
+    run = lambda: review.review_queue("Queue", items)
+    results, frames = _run_with_clicks(monkeypatch, run, steps, **size)
+    decided = results and {
+        r.id: r.decision.value for r in results if r.decision != "pending"
+    }
+    return decided, ["\n".join(t for _y, _x, t in frame) for frame in frames]
+
+
+def test_queue_row_clicks_select_and_never_decide(monkeypatch):
+    double = "BUTTON1_DOUBLE_CLICKED"
+    steps = [
+        _click("Book 04"),
+        _click("Book 07", action=double),
+        _click("Book 07", action="BUTTON3_CLICKED"),
+        (0, 5, "BUTTON1_CLICKED", 0),
+        _click("30 shown"),
+        "c",
+    ]
+    decided, text = _queue_with_clicks(monkeypatch, steps)
+    assert decided == {}
+    assert ">[ ] Book 04" in text[1]
+    assert all(">[ ] Book 07" in frame for frame in text[2:])
+
+
+def test_queue_decision_buttons_follow_the_row(monkeypatch):
+    steps = [
+        _click("Book 02"),
+        _click("a Accept"),
+        _click("Book 05"),
+        _click("r Reject"),
+        menu.curses.KEY_END,
+        _click("Book 27"),  # the list has scrolled
+        _click("d Defer"),
+        _click("Book 28"),
+        _click("a Accept"),
+        _click("p Clear"),
+        _click("c Commit"),
+    ]
+    decided, _text = _queue_with_clicks(monkeypatch, steps)
+    assert decided == {"id2": "accept", "id5": "reject", "id27": "defer"}
+
+
+@pytest.mark.parametrize(
+    "button, decision",
+    [("A Accept", "accept"), ("R Reject", "reject"), ("D Defer", "defer")],
+)
+def test_queue_bulk_buttons_touch_only_shown_rows(monkeypatch, button, decision):
+    monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: "Book 1")
+    steps = [_click("/ Filter"), _click(button), _click("c Commit")]
+    decided, text = _queue_with_clicks(monkeypatch, steps)
+    assert decided == {f"id{i}": decision for i in range(10, 20)}
+    assert "30 shown:" in text[0] and "10 shown:" in text[1]
+
+
+def test_queue_cancel_and_empty_filter_buttons(monkeypatch):
+    assert _queue_with_clicks(monkeypatch, [_click("q Cancel")])[0] is None
+    # With no rows shown the decision buttons are dead; commit still works.
+    monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: "zzz")
+    steps = ["/", *[_click(t) for t in ("a Accept", "A Accept", "c Commit")]]
+    decided, text = _queue_with_clicks(monkeypatch, steps)
+    assert decided == {} and "0 shown:" in text[1]
+
+
+def test_queue_filter_text_is_never_a_button(monkeypatch):
+    monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: "B  q x  c y")
+    items = [review.ReviewItem("x", "B  q x  c y")]
+    steps = ["/", _click("q x", nth=1), _click("c y", nth=1), "a", "c"]
+    decided, text = _queue_with_clicks(monkeypatch, steps, items)
+    assert decided == {"x": "accept"} and len(text) == 5
+
+
+def test_queue_panes_open_scroll_and_close_by_mouse(monkeypatch):
+    down, up = "BUTTON5_PRESSED", "BUTTON4_PRESSED"
+    steps = [
+        (5, 5, down, 0),
+        _click("v Detail"),
+        (5, 5, down, 0),
+        (5, 5, down, 0),
+        (5, 5, up, 0),
+        _click("detail 1.05"),
+        _click("a Accept"),
+        _click("v List"),
+        _click("Tab Diff"),
+        _click("s Layout"),
+        _click("Tab List"),
+        (5, 5, up, 0),
+        _click("c Commit"),
+    ]
+    decided, text = _queue_with_clicks(monkeypatch, steps)
+    assert decided == {"id1": "accept"}  # the pane's wheel left the row alone
+    assert ">[ ] Book 01" in text[1]
+    first = [re.search(r"detail 1\.(\d\d)", frame) for frame in text]
+    assert [m and int(m[1]) for m in first[2:8]] == [0, 3, 6, 3, 3, 3]
+    assert ">[a] Book 01" in text[8]
+    assert "[Diff: unified]" in text[9] and "[Diff: side-by-side]" in text[10]
+    assert ">[ ] Book 00" in text[12]
+    # A diff too narrow for two columns does not offer the layout button.
+    _decided, text = _queue_with_clicks(monkeypatch, ["\t", "q"], w=40)
+    assert "s Layout" not in text[1]
+
+
+def test_queue_wheel_stops_at_both_ends(monkeypatch):
+    up, down = (3, 3, "BUTTON4_PRESSED", 0), (3, 3, "BUTTON5_PRESSED", 0)
+    _d, text = _queue_with_clicks(monkeypatch, [up, *[down] * 40, "q"], h=10)
+    assert ">[ ] Book 00" in text[1] and ">[ ] Book 29" in text[-1]
+    items = [review.ReviewItem("x", "only")]
+    monkeypatch.setattr(menu, "_tui_prompt_str", lambda label, default: "zzz")
+    assert _queue_with_clicks(monkeypatch, ["/", down, up, "c"], items)[0] == {}
+
+
+def test_queue_clicks_after_a_resize_use_the_new_layout(monkeypatch):
+    # The old position of a button means nothing once the screen changed.
+    items = [review.ReviewItem(f"id{i}", f"Book {i:02d}") for i in range(30)]
+    scr_h = {"h": 24}
+    real = _FakeScr.getmaxyx
+    monkeypatch.setattr(_FakeScr, "getmaxyx", lambda self: (scr_h["h"], real(self)[1]))
+    frames = []
+
+    def shrink(label, default):
+        scr_h["h"] = 12
+        return default
+
+    monkeypatch.setattr(menu, "_tui_prompt_str", shrink)
+    steps = [
+        "/",
+        (23, 2, "BUTTON1_CLICKED", 0),  # where "c Commit" was
+        _click("a Accept"),
+        _click("c Commit"),
+    ]
+    run = lambda: review.review_queue("Queue", items)
+    results, frames = _run_with_clicks(monkeypatch, run, steps)
+    assert [r.id for r in results if r.decision == "accept"] == ["id0"]
+    assert max(y for y, _x, _t in frames[1]) == 11
+
+
+def test_menu_ignores_hints_it_has_no_key_for(monkeypatch):
+    # In a menu that filters, "n" would be typed into the filter.
+    run = _pick([f"Item {i}" for i in range(20)], hints="⏎ Select  n New  / Find")
+    steps = [_click("n New"), _click("/ Find"), "\r"]
+    result, frames = _run_with_clicks(monkeypatch, run, steps)
+    assert result == (0, 0)
+    assert all("n New" in "".join(t for _y, _x, t in frame) for frame in frames)
+
+
+_QUEUE_CHILD = (
+    "import sys, vir_tui as v\n"
+    "items = [v.ReviewItem(str(i), f'Book {i}') for i in range(30)]\n"
+    "got = v.review_queue('Q', items)\n"
+    "sys.stderr.write(repr([(r.id, r.decision.value) for r in got"
+    " if r.decision != 'pending']))\n"
+)
+
+
+def test_pty_queue_by_mouse_alone():
+    if not menu.HAVE_CURSES:
+        pytest.skip("curses unavailable")
+    # Row 4 is Book 3; the buttons sit on the last two rows.
+    clicks = [(4, 6, 2), (22, 11, 1), (23, 0, 1)]
+    assert _click_child(_QUEUE_CHILD, clicks)[0] == "[('3', 'reject')]"
+
+
+def test_pty_resize_moves_the_buttons():
+    if not menu.HAVE_CURSES:
+        pytest.skip("curses unavailable")
+    clicks = [(4, 6, 1), (22, 0, 1), (15, 80), (23, 0, 1), (14, 0, 1)]
+    assert _click_child(_QUEUE_CHILD, clicks)[0] == "[('3', 'accept')]"
+
+
+def test_pty_mouse_mode_is_reset_after_an_exception():
+    if not menu.HAVE_CURSES:
+        pytest.skip("curses unavailable")
+    code = (
+        "import vir_tui\n"
+        "with vir_tui.interactive_session():\n"
+        "    vir_tui.tui_select('T', [('', ['One'])])\n"
+        "    raise SystemExit(3)\n"
+    )
+    _err, stream = _click_child(code, [], keys=b"q")
+    modes = re.findall(rb"\x1b\[\?[0-9;]*1000([hl])", stream)
+    assert b"h" in modes and modes[-1] == b"l"
+
+
+def test_mouse_demo_runs():
+    if not menu.HAVE_CURSES:
+        pytest.skip("curses unavailable")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    demo = os.path.join(root, "examples", "mouse_demo.py")
+    code = f"import runpy\nrunpy.run_path({demo!r}, run_name='__main__')"
+    down = b"\x1bOB"
+    # Open the host-drawn panel, leave it, and quit.
+    err, stream = _click_child(code, [], keys=down * 6 + b"\r" + b"q" + b"q")
+    assert err == "" and b"Picked: " in stream

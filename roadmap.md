@@ -103,14 +103,17 @@ history); the living part is Open / parked below.
   clickable hints in menus and the pager.
 - **2.19.0 (2026-12-31)**: #65 slice 2, Yes/No buttons, click-to-place prompt
   cursor, and clickable notices.
+- **2.20.0 (2026-12-31)**: #65 slice 3, the review queue by mouse, and
+  `examples/mouse_demo.py`.
 
 ## Open / parked
 
 Open bugs live in the GitHub issue tracker. Reopened feature work:
 
 - [ ] **#65** mouse control for every interactive widget. Shipped: hit
-      testing, menus and the pager (2.18.0), prompts and notices (2.19.0).
-      Next: the review queue. Dragging, hover and scrollbars are out.
+      testing, menus and the pager (2.18.0), prompts and notices (2.19.0),
+      the review queue and a demo (2.20.0). Open until tried by hand in
+      Ghostty and Kitty. Dragging, hover and scrollbars are out.
 
 ### Consumer Updates
 

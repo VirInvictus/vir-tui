@@ -63,7 +63,7 @@ Opt-in additive surface for formatted cards (#56); everything builds on the untr
 
 ## Mouse (`vir_tui.mouse`, #65)
 
-In menus, the pager and prompts, a click on a hint such as `q Quit` does what the key does. This includes a host's own `hints`, when a hint starts with a key's name (`↑↓`, `←→`, `PgUp/PgDn`, `⏎`, `⌫`, `Esc`, `q`, `q/Esc`, `y`, `n`, `/`, `n/N`, `g/G`, `Ctrl-U`) and is set apart by two spaces: `"↑↓ Navigate  ⏎ Select  Esc Back"`. In a prompt's field, a click moves the cursor. While the mouse is on, most terminals select text with Shift held.
+In every widget, a click on a hint such as `q Quit` does what the key does. This includes the `hints` a host passes to `tui_select`, when a hint starts with a key's name (`↑↓`, `PgUp/PgDn`, `⏎`, `⌫`, `Esc`, `q`, `q/Esc`) and is set apart by two spaces: `"↑↓ Navigate  ⏎ Select  Esc Back"`. In a prompt's field, a click moves the cursor. While the mouse is on, most terminals select text with Shift held.
 
 - **`configure_mouse(*, enabled)`**: turns mouse input on (the default) or off for this process, at once if a session is open. `VIR_TUI_MOUSE=0` or `1` overrides the host. Raises `TypeError` for anything but a bool.
 - **`read_mouse()`**: the `MouseEvent` behind a `curses.KEY_MOUSE` key, or `None`. Call it once for each `KEY_MOUSE`.
@@ -81,6 +81,15 @@ if key == curses.KEY_MOUSE and (event := vir_tui.read_mouse()):
     if event.activates and (row := hits.at(event.y, event.x)) is not None:
         chosen = row
 ```
+
+`examples/mouse_demo.py` shows every control, including a host-drawn panel, on made-up data.
+
+| Where | What to expect |
+| --- | --- |
+| Ghostty, Kitty, xterm | Clicks, double-clicks and the wheel, as their terminfo entries describe them. Tested with injected events, not by every release of each terminal. |
+| tmux | Works with tmux's own `mouse` option on or off. |
+| SSH | The mouse travels with the other input. The remote machine needs a terminfo entry for your `TERM`; without one, widgets fall back to text. |
+| No mouse support, or `VIR_TUI_MOUSE=0` | The keyboard does everything. |
 
 ## Image placement (`vir_tui.graphics`, #59)
 
@@ -139,7 +148,7 @@ review, the text prompt keeps the decisions already made, the active filter,
 selected row, and diff layout.
 
 - **`Decision`, `ReviewItem`, `ReviewResult`, `DiffView`**: the model. `Decision` is `pending`/`accept`/`reject`/`defer`; `ReviewItem(id, label, detail=..., diff=..., data=...)` carries a stable caller `id`, the one-line label, an optional detail pane (`Document` or plain string), an optional `DiffView(old, new, filename=...)`, and opaque host `data`; `ReviewResult(id, decision)` is one committed row.
-- **`review_queue(title, items, *, sort_key=None, default_id=None)`**: the interactive loop; returns one `ReviewResult` per input item in input order, or `None` on cancel. Keys: arrows (or `j`/`k`)/PageUp/PageDown/Home/End navigate the scrollable list or scroll an open detail/diff pane without changing the selected row, `a`/`r`/`d` decide the selected row, `p` clears it, capital `A`/`R`/`D` bulk-decide **only the rows the filter currently shows** (hidden filtered entries are never touched), `/` edits the substring filter on labels, `v` toggles the detail pane, `Tab` toggles the diff pane (unified by default, `s` flips to side-by-side columns on terminals wide enough for two 20-cell columns), `c` commits, `q`/Esc cancels. The top row shows the title, or the open pane and its row, with the position among the visible rows and the decision counts over all rows (`row 4/30 · a:1 r:1 d:1 p:27`); colors follow `configure_theme`, and a `Document` detail keeps its bold, underline and dim (#85). `sort_key` orders rows at construction; `default_id` starts the cursor on that row. The curses loop draws into the session's persistent screen when one is open (a one-shot wrapper only when no session owns one) and leaves the session active as it found it. Without curses the same semantics run as a command loop over stdin (`a 2`, `f text`, `A`, `diff 2`, `s`, `c`, `q`); EOF cancels and Ctrl-C propagates like the other text prompts.
+- **`review_queue(title, items, *, sort_key=None, default_id=None)`**: the interactive loop; returns one `ReviewResult` per input item in input order, or `None` on cancel. Keys: arrows (or `j`/`k`)/PageUp/PageDown/Home/End navigate the scrollable list or scroll an open detail/diff pane without changing the selected row, `a`/`r`/`d` decide the selected row, `p` clears it, capital `A`/`R`/`D` bulk-decide **only the rows the filter currently shows** (hidden filtered entries are never touched), `/` edits the substring filter on labels, `v` toggles the detail pane, `Tab` toggles the diff pane (unified by default, `s` flips to side-by-side columns on terminals wide enough for two 20-cell columns), `c` commits, `q`/Esc cancels. With a mouse (#65), a click on a row selects it and never decides, the wheel moves the list or scrolls the open pane, and the two hint rows are buttons. The bulk buttons are separate and name how many rows they affect (`10 shown:  A Accept  R Reject  D Defer`). The top row shows the title, or the open pane and its row, with the position among the visible rows and the decision counts over all rows (`row 4/30 · a:1 r:1 d:1 p:27`); colors follow `configure_theme`, and a `Document` detail keeps its bold, underline and dim (#85). `sort_key` orders rows at construction; `default_id` starts the cursor on that row. The curses loop draws into the session's persistent screen when one is open (a one-shot wrapper only when no session owns one) and leaves the session active as it found it. Without curses the same semantics run as a command loop over stdin (`a 2`, `f text`, `A`, `diff 2`, `s`, `c`, `q`); EOF cancels and Ctrl-C propagates like the other text prompts.
 
 ## Theming and host-drawn widgets
 

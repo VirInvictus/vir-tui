@@ -1,3 +1,22 @@
+# 2.20.0 (2026-12-31): Make the review queue work with the mouse
+
+Third part of full mouse control (#65).
+
+- **Review queue**: click a row to select it, use the wheel on the list or the
+  open pane, and click the hints to decide, filter, open a pane, commit or
+  cancel. Clicking or double-clicking a row never decides anything.
+- **Bulk buttons** are separate and say how many rows they affect, such as `10
+  shown:  A Accept  R Reject  D Defer`.
+- **Hints use two rows**, so `c Commit` and `q Cancel` are visible on an
+  80-column screen. They used to run off the end. No list rows are lost.
+- **Fixed, menu hints**: in a menu with a filter, clicking a host's hint such as
+  `n New` typed the letter into the filter. Menus now only act on hints for keys
+  they handle.
+- **Demo**: `examples/mouse_demo.py` has every control on made-up data.
+- **Docs**: `API.md` says what to expect in Ghostty, Kitty, tmux and over SSH.
+- **Tests**: 384 pass on Linux. They include a real terminal resize and a queue
+  driven only by mouse.
+
 # 2.19.0 (2026-12-31): Give Yes/No questions real buttons and prompts a clickable cursor
 
 Second part of full mouse control (#65). The review queue follows.

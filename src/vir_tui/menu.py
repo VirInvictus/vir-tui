@@ -853,6 +853,12 @@ _HINT_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     "Ctrl-U": (("Ctrl-U", "\x15"),),
 }
 
+# A filter would type the other letters, so a menu's hints stop here.
+_MENU_HINT_KEYS = {
+    name: _HINT_KEYS[name]
+    for name in ("↑↓", "PgUp/PgDn", "⏎", "⌫", "Esc", "q", "q/Esc")
+}
+
 # One hint: words joined by single spaces.
 _HINT_RE = re.compile(r"\S+(?: \S+)*")
 
@@ -865,7 +871,12 @@ class _KeyPress:
 
 
 def _map_hints(
-    hits: mouse.HitMap[Any], y: int, x: int, text: str, start: int = 0
+    hits: mouse.HitMap[Any],
+    y: int,
+    x: int,
+    text: str,
+    start: int = 0,
+    keys: dict[str, tuple[tuple[str, str], ...]] = _HINT_KEYS,
 ) -> None:
     """Make the hints in ``text``, drawn at ``(y, x)``, clickable. A hint is
     a run of text between double spaces that starts with a key's name;
@@ -873,8 +884,8 @@ def _map_hints(
     typed text may sit."""
     for match in _HINT_RE.finditer(text, start):
         hint = match.group()
-        named = [key for key in _HINT_KEYS if f"{hint} ".startswith(f"{key} ")]
-        parts = _HINT_KEYS[max(named, key=len)] if named else ()
+        named = [key for key in keys if f"{hint} ".startswith(f"{key} ")]
+        parts = keys[max(named, key=len)] if named else ()
         pos = match.start()
         for i, (part, name) in enumerate(parts):
             # The last half also carries the label.
@@ -1505,7 +1516,7 @@ def _tui_select(
         hints_line = _fit_cells(hints_line, hints_w)
         hint_attr = curses.color_pair(_CP_HINT) | curses.A_DIM
         _safe_addstr(stdscr, y, hx, hints_line, hint_attr)
-        _map_hints(hits, y, hx, hints_line, typed)
+        _map_hints(hits, y, hx, hints_line, typed, _MENU_HINT_KEYS)
 
         stdscr.refresh()
         return hits, first_row, shown

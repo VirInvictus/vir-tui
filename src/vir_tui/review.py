@@ -19,7 +19,7 @@ from enum import Enum
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any
 
-from . import menu
+from . import menu, mouse
 from .core import _sanitize_controls
 from .menu import _single_line
 from .richtext import Document, Style, _document_rows, _run_attr, render_document
@@ -46,6 +46,11 @@ _BADGE = {
     Decision.REJECT: "[r]",
     Decision.DEFER: "[d]",
 }
+
+# The queue's hints, as buttons (#65). Every bulk action is its own button:
+# none of them may be what a click on a shared label happens to mean.
+_HINT_KEYS = {name: ((name, name),) for name in "ardpARDcq/vs"}
+_HINT_KEYS["Tab"] = (("Tab", "\t"),)
 
 
 @dataclass
@@ -160,7 +165,9 @@ def review_queue(
     to every row the filter currently shows and never to hidden rows.
     ``/`` edits the filter, ``v`` toggles the detail pane, ``Tab`` toggles
     the diff pane, ``s`` flips a wide diff between unified and side-by-side
-    columns, ``c`` commits, ``q``/Esc cancels. Without curses the same
+    columns, ``c`` commits, ``q``/Esc cancels. With a mouse, a click on a
+    row selects it and never decides, the wheel moves the list or the open
+    pane, and the hints are buttons (#65). Without curses the same
     semantics run as a command loop over stdin."""
     items = list(items)
     # Updating a decision keeps its insertion order, independent of display order.
@@ -205,6 +212,7 @@ def _queue_curses(
                 sel = max(len(shown) - 1, 0)
             stdscr.erase()
             h, w = stdscr.getmaxyx()
+            hits: mouse.HitMap[int | menu._KeyPress] = mouse.HitMap(h, w)
             item_attr = curses.color_pair(menu.CP_ITEM)
             it = shown[sel] if shown else None
             left = title
@@ -226,6 +234,7 @@ def _queue_curses(
                         attr = curses.color_pair(menu.CP_SELECTED) | curses.A_BOLD
                     line = f"{mark}{badge} {_single_line(row.label)}"
                     menu.safe_addstr(stdscr, 1 + i, 0, menu._pad_cells(line, w), attr)
+                    hits.add(1 + i, 0, 1, w, top + i)
             else:
                 if pane == "detail":
                     mode = "Detail"
@@ -271,16 +280,47 @@ def _queue_curses(
                 _status_row(left, status, w),
                 curses.color_pair(menu.CP_TITLE) | curses.A_BOLD,
             )
-            hints = "a/r/d decide · p clear · A/R/D visible · / filter · v detail · Tab diff · s layout · c commit · q cancel"
-            if query:
-                # First, or an 80-column terminal clips it off the end.
-                hints = f"filter:{_single_line(query)} · {hints}"
-            hint_line = menu._fit_cells(hints, max(0, w - 1))
             hint_attr = curses.color_pair(menu.CP_HINT) | curses.A_DIM
-            menu.safe_addstr(stdscr, h - 2, 0, hint_line, hint_attr)
+            decide = menu._fit_cells(
+                "a Accept  r Reject  d Defer  p Clear  "
+                f"{len(shown)} shown:  A Accept  R Reject  D Defer",
+                max(0, w - 1),
+            )
+            menu.safe_addstr(stdscr, h - 2, 0, decide, hint_attr)
+            menu._map_hints(hits, h - 2, 0, decide, keys=_HINT_KEYS)
+            # The filter's own text is never a button, whatever it says.
+            fixed = "c Commit  q Cancel  / Filter"
+            typed = f": {menu._fit_cells(_single_line(query), 24)}" if query else ""
+            panes = "  v List" if pane == "detail" else "  v Detail"
+            panes += "  Tab List" if pane == "diff" else "  Tab Diff"
+            if pane == "diff" and diff_width >= 46:
+                panes += "  s Layout"
+            actions = menu._fit_cells(fixed + typed + panes, max(0, w - 1))
+            menu.safe_addstr(stdscr, h - 1, 0, actions, hint_attr)
+            menu._map_hints(hits, h - 1, 0, actions[: len(fixed)], keys=_HINT_KEYS)
+            menu._map_hints(
+                hits, h - 1, 0, actions, len(fixed + typed), keys=_HINT_KEYS
+            )
             stdscr.refresh()
 
-            key = stdscr.get_wch()
+            key = menu._next_key(stdscr)
+            if key == curses.KEY_MOUSE:
+                event = mouse.read_mouse()
+                if event is None:
+                    continue
+                hit = hits.at(event.y, event.x)
+                if event.activates and isinstance(hit, menu._KeyPress):
+                    key = hit.key  # dispatched below, like the key itself
+                elif event.activates and isinstance(hit, int):
+                    sel = hit  # a row click only ever selects
+                elif event.action in ("wheel_up", "wheel_down"):
+                    step = -1 if event.action == "wheel_up" else 1
+                    if pane is None:
+                        sel = max(0, min(sel + step, last))
+                    else:
+                        pane_top = max(0, min(pane_top + 3 * step, last))
+                if key == curses.KEY_MOUSE:
+                    continue
             if key in ("q", "Q", "\x1b", 27):
                 return None
             if key == "c":
