@@ -2,9 +2,7 @@
 
 > **Status: stable and maintained.** Bug reports welcome. Feature development is closed except for items explicitly reopened on the [roadmap](https://github.com/VirInvictus/vir-tui/blob/main/roadmap.md).
 
-A lightweight, terminal UI primitive library for the VirInvictus CLI toolchain.
-
-Provides a curses-based interactive menu with type-to-filter and mouse support, a scrollable results pager, ANSI colors with `NO_COLOR` and TTY gating, boxed input prompt lifecycles, theme overrides, and a session-aware progress box for CLI applications that run headless but offer an interactive terminal interface.
+vir-tui is a dependency-free Python library for adding interactive terminal interfaces to POSIX command-line applications. Build filterable menus, searchable pagers, editable prompts, progress displays, rich-text panels and review queues with keyboard and mouse navigation. Render optional Kitty graphics, customize themes and draw your own widgets. Interactive components degrade to plain text when curses or a suitable terminal is unavailable, making the same application usable interactively or through scripts.
 
 Used by [CalibreQuarry](https://github.com/VirInvictus/CalibreQuarry) and [lattice-music](https://github.com/VirInvictus/lattice-music) for their full interactive sessions, and by [bindery-cli](https://github.com/VirInvictus/bindery-cli) for its formatters, theme presets, and the `tqdm` re-export.
 
