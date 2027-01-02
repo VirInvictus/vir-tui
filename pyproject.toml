@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "vir-tui"
 version = "2.20.0"
-description = "A lightweight, terminal UI primitive library for the VirInvictus CLI toolchain."
+description = "Dependency-free Python TUI library for POSIX CLI apps: filterable menus, mouse navigation, searchable pagers, prompts, progress, rich text, review queues and optional Kitty graphics, with plain-text fallbacks."
 readme = "README.md"
 requires-python = ">=3.14"
 license = "GPL-3.0-or-later"
